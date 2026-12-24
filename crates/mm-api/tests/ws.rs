@@ -14,7 +14,7 @@ fn event(name: &str) -> String {
 #[test]
 fn parses_posted_with_double_encoded_post() {
     match parse_event(&event("posted")).unwrap() {
-        Some(WsEvent::Posted(p)) => {
+        Some(WsEvent::Posted { post: p, .. }) => {
             assert_eq!(p.id, "p1");
             assert_eq!(p.message, "hi");
         }
@@ -97,7 +97,7 @@ async fn connects_and_streams_events() {
     ));
     assert!(matches!(
         conn.next_event().await,
-        Some(Ok(WsEvent::Posted(p))) if p.id == "p1"
+        Some(Ok(WsEvent::Posted { post: p, .. })) if p.id == "p1"
     ));
     assert!(conn.next_event().await.is_none());
     let headers = server.await.unwrap();
@@ -208,4 +208,299 @@ async fn connect_times_out_when_server_never_answers() {
     .await
     .expect("connect should give up on its own");
     assert_eq!(result.err(), Some(ApiError::Network("timeout".into())));
+}
+
+fn frame(event: &str, data: &str, broadcast: &str) -> String {
+    format!(r#"{{"event":"{event}","data":{data},"broadcast":{broadcast},"seq":1}}"#)
+}
+
+#[test]
+fn posted_carries_mentions_and_team_id() {
+    let text = frame(
+        "posted",
+        &format!(
+            r#"{{"channel_type":"O","mentions":"[\"u7\",\"u8\"]","post":"{POST_JSON}","team_id":"t1"}}"#
+        ),
+        r#"{"channel_id":"c1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::Posted {
+            post,
+            mentions,
+            team_id,
+        }) => {
+            assert_eq!(post.id, "p1");
+            assert_eq!(mentions, vec!["u7", "u8"]);
+            assert_eq!(team_id, "t1");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn posted_without_mentions_is_empty() {
+    let text = frame(
+        "posted",
+        &format!(r#"{{"channel_type":"D","post":"{POST_JSON}","team_id":""}}"#),
+        "{}",
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::Posted {
+            mentions, team_id, ..
+        }) => {
+            assert!(mentions.is_empty());
+            assert_eq!(team_id, "");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn multiple_channels_viewed_parses_times() {
+    let text = frame(
+        "multiple_channels_viewed",
+        r#"{"channel_times":{"c1":1798110892537,"c2":5}}"#,
+        r#"{"user_id":"u1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::ChannelsViewed { times }) => {
+            assert_eq!(times.len(), 2);
+            assert_eq!(times["c1"], 1798110892537);
+            assert_eq!(times["c2"], 5);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn channel_viewed_maps_to_channels_viewed() {
+    let text = frame(
+        "channel_viewed",
+        r#"{"channel_id":"c1"}"#,
+        r#"{"user_id":"u1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::ChannelsViewed { times }) => {
+            assert_eq!(times.len(), 1);
+            // Taken from the system clock: some time after 2020.
+            assert!(times["c1"] > 1_577_836_800_000);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn sidebar_category_updated_decodes_inner_json() {
+    let text = frame(
+        "sidebar_category_updated",
+        r#"{"updatedCategories":"[{\"id\":\"favorites_u1_t1\",\"user_id\":\"u1\",\"team_id\":\"t1\",\"type\":\"favorites\",\"display_name\":\"Favorites\",\"sorting\":\"\",\"muted\":false,\"collapsed\":true,\"channel_ids\":[\"c1\"]}]"}"#,
+        r#"{"user_id":"u1","team_id":"t1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::CategoriesUpdated(cats)) => {
+            assert_eq!(cats.len(), 1);
+            assert_eq!(cats[0].id, "favorites_u1_t1");
+            assert!(cats[0].collapsed);
+            assert_eq!(cats[0].channel_ids, vec!["c1"]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn category_created_uses_broadcast_team() {
+    for name in [
+        "sidebar_category_created",
+        "sidebar_category_deleted",
+        "sidebar_category_order_updated",
+    ] {
+        let text = frame(name, r#"{"team_id":"from_data"}"#, r#"{"team_id":"t1"}"#);
+        assert_eq!(
+            parse_event(&text).unwrap(),
+            Some(WsEvent::CategoriesChanged {
+                team_id: "t1".into()
+            }),
+            "{name}"
+        );
+    }
+    let text = frame("sidebar_category_created", r#"{"team_id":"t2"}"#, "{}");
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::CategoriesChanged {
+            team_id: "t2".into()
+        })
+    );
+}
+
+#[test]
+fn direct_added_is_channel_joined() {
+    let text = frame(
+        "direct_added",
+        r#"{"creator_id":"u1","teammate_id":"u2"}"#,
+        r#"{"channel_id":"c9"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelJoined {
+            channel_id: "c9".into(),
+            user_id: String::new()
+        })
+    );
+    let text = frame(
+        "group_added",
+        r#"{"teammate_ids":"[]"}"#,
+        r#"{"channel_id":"c8"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelJoined {
+            channel_id: "c8".into(),
+            user_id: String::new()
+        })
+    );
+}
+
+#[test]
+fn user_added_carries_user_id() {
+    let text = frame(
+        "user_added",
+        r#"{"user_id":"u5","team_id":"t1"}"#,
+        r#"{"channel_id":"c3"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelJoined {
+            channel_id: "c3".into(),
+            user_id: "u5".into()
+        })
+    );
+}
+
+#[test]
+fn user_removed_reads_data_then_broadcast() {
+    let text = frame(
+        "user_removed",
+        r#"{"channel_id":"c1","user_id":"u1"}"#,
+        r#"{"channel_id":"cb","user_id":"ub"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelLeft {
+            channel_id: "c1".into(),
+            user_id: "u1".into()
+        })
+    );
+    let text = frame(
+        "user_removed",
+        r#"{"remover_id":"u2"}"#,
+        r#"{"channel_id":"cb","user_id":"ub"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelLeft {
+            channel_id: "cb".into(),
+            user_id: "ub".into()
+        })
+    );
+}
+
+#[test]
+fn channel_updated_decodes_inner_json() {
+    let text = frame(
+        "channel_updated",
+        r#"{"channel":"{\"id\":\"c1\",\"team_id\":\"t1\",\"type\":\"P\",\"name\":\"n\",\"display_name\":\"New Name\",\"delete_at\":0}"}"#,
+        r#"{"channel_id":"c1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::ChannelUpdated(ch)) => {
+            assert_eq!(ch.id, "c1");
+            assert_eq!(ch.display_name, "New Name");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn channel_deleted_parses() {
+    let text = frame(
+        "channel_deleted",
+        r#"{"channel_id":"c1","delete_at":123}"#,
+        r#"{"team_id":"t1"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ChannelDeleted {
+            channel_id: "c1".into()
+        })
+    );
+}
+
+#[test]
+fn status_change_parses() {
+    let text = frame(
+        "status_change",
+        r#"{"user_id":"u2","status":"away"}"#,
+        r#"{"user_id":"u2"}"#,
+    );
+    assert_eq!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::StatusChanged {
+            user_id: "u2".into(),
+            status: "away".into()
+        })
+    );
+}
+
+#[test]
+fn preferences_changed_decodes_inner_json() {
+    let text = frame(
+        "preferences_changed",
+        r#"{"preferences":"[{\"user_id\":\"u1\",\"category\":\"display_settings\",\"name\":\"collapsed_reply_threads\",\"value\":\"on\"}]"}"#,
+        r#"{"user_id":"u1"}"#,
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::PreferencesChanged(prefs)) => {
+            assert_eq!(prefs.len(), 1);
+            assert_eq!(prefs[0].name, "collapsed_reply_threads");
+            assert_eq!(prefs[0].value, "on");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn bad_inner_json_is_decode_error() {
+    for (name, data) in [
+        (
+            "sidebar_category_updated",
+            r#"{"updatedCategories":"{oops"}"#,
+        ),
+        ("channel_updated", r#"{"channel":"{oops"}"#),
+        ("preferences_changed", r#"{"preferences":"{oops"}"#),
+        ("posted", r#"{"mentions":"[]","post":"{oops"}"#),
+    ] {
+        let text = frame(name, data, "{}");
+        assert!(
+            matches!(parse_event(&text), Err(ApiError::Decode(_))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bad_mentions_keep_the_post_with_no_mentions() {
+    let post = r#"{\"id\":\"p1\",\"channel_id\":\"c1\"}"#;
+    for mentions in [r#""{oops""#, "null", "42", r#""[1,2]""#] {
+        let data = format!(r#"{{"mentions":{mentions},"post":"{post}"}}"#);
+        let text = frame("posted", &data, "{}");
+        match parse_event(&text) {
+            Ok(Some(WsEvent::Posted {
+                post, mentions: m, ..
+            })) => {
+                assert_eq!(post.id, "p1", "{mentions}");
+                assert!(m.is_empty(), "{mentions}");
+            }
+            other => panic!("{mentions}: {other:?}"),
+        }
+    }
 }

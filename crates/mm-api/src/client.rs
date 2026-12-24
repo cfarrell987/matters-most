@@ -6,7 +6,10 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::{ApiError, MFA_REQUIRED_ERROR_ID};
-use crate::models::{ApiErrorBody, Channel, Post, PostList, Team, User};
+use crate::models::{
+    ApiErrorBody, Channel, ChannelMember, ClientConfig, Post, PostList, Preference,
+    SidebarCategories, SidebarCategory, Team, TeamUnread, User, UserStatus,
+};
 
 /// Trims, defaults to https, keeps any subpath, and ensures a trailing slash.
 pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
@@ -145,6 +148,15 @@ impl Client {
         Self::decode(self.send(request).await?).await
     }
 
+    pub(crate) async fn put<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let request = self.http.put(self.endpoint(path)?).json(body);
+        Self::decode(self.send(request).await?).await
+    }
+
     /// `GET system/ping`; needs no session.
     pub async fn ping(&self) -> Result<(), ApiError> {
         let _: serde_json::Value = self.get("system/ping").await?;
@@ -210,6 +222,80 @@ impl Client {
             body["root_id"] = root_id.into();
         }
         self.post("posts", &body).await
+    }
+
+    pub async fn sidebar_categories(
+        &self,
+        user_id: &str,
+        team_id: &str,
+    ) -> Result<SidebarCategories, ApiError> {
+        self.get(&format!(
+            "users/{user_id}/teams/{team_id}/channels/categories"
+        ))
+        .await
+    }
+
+    pub async fn update_sidebar_category(
+        &self,
+        category: &SidebarCategory,
+    ) -> Result<SidebarCategory, ApiError> {
+        self.put(
+            &format!(
+                "users/{}/teams/{}/channels/categories/{}",
+                category.user_id, category.team_id, category.id
+            ),
+            category,
+        )
+        .await
+    }
+
+    pub async fn my_channel_members(&self, team_id: &str) -> Result<Vec<ChannelMember>, ApiError> {
+        self.get(&format!("users/me/teams/{team_id}/channels/members"))
+            .await
+    }
+
+    pub async fn channel(&self, channel_id: &str) -> Result<Channel, ApiError> {
+        self.get(&format!("channels/{channel_id}")).await
+    }
+
+    pub async fn my_channel_member(&self, channel_id: &str) -> Result<ChannelMember, ApiError> {
+        self.get(&format!("channels/{channel_id}/members/me")).await
+    }
+
+    /// Marks `channel_id` as viewed (read), optionally also closing `prev_channel_id`.
+    pub async fn view_channel(
+        &self,
+        channel_id: &str,
+        prev_channel_id: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({
+            "channel_id": channel_id,
+            "prev_channel_id": prev_channel_id.unwrap_or(""),
+            "collapsed_threads_supported": true,
+        });
+        let _: serde_json::Value = self.post("channels/members/me/view", &body).await?;
+        Ok(())
+    }
+
+    pub async fn my_teams_unread(&self) -> Result<Vec<TeamUnread>, ApiError> {
+        self.get("users/me/teams/unread").await
+    }
+
+    pub async fn my_preferences(&self) -> Result<Vec<Preference>, ApiError> {
+        self.get("users/me/preferences").await
+    }
+
+    /// Needs a token: the unauthenticated response omits `CollapsedThreads`.
+    pub async fn client_config(&self) -> Result<ClientConfig, ApiError> {
+        self.get_with_query("config/client", &[("format", "old".to_string())])
+            .await
+    }
+
+    pub async fn user_statuses(&self, ids: &[String]) -> Result<Vec<UserStatus>, ApiError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.post("users/status/ids", ids).await
     }
 
     pub async fn logout(&self) -> Result<(), ApiError> {

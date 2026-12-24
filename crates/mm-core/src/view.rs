@@ -2,6 +2,9 @@
 
 use mm_api::ChannelType;
 
+use crate::sidebar::{
+    Presence, SidebarSection, build_sidebar, current_team_badge, other_team_badge,
+};
 use crate::store::Store;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +28,8 @@ pub enum ConnState {
 pub struct TeamItem {
     pub id: String,
     pub display_name: String,
+    pub unread: bool,
+    pub mentions: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +37,10 @@ pub struct ChannelItem {
     pub id: String,
     pub label: String,
     pub kind: ChannelType,
+    pub unread: bool,
+    pub mentions: i64,
+    pub muted: bool,
+    pub presence: Option<Presence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +58,12 @@ pub struct ViewModel {
     pub connection: ConnState,
     pub teams: Vec<TeamItem>,
     pub current_team: Option<String>,
-    pub channels: Vec<ChannelItem>,
+    pub sections: Vec<SidebarSection>,
     pub open_channel: Option<String>,
     pub posts: Vec<PostItem>,
     pub error: Option<String>,
+    /// Server URL to prefill on the login form (set by the engine).
+    pub last_server: Option<String>,
 }
 
 /// Builds a snapshot from the store. Posts are those of the open channel, in
@@ -63,31 +74,29 @@ pub fn build_view(
     conn: &ConnState,
     error: Option<&str>,
 ) -> ViewModel {
+    let sections = store
+        .current_team
+        .as_deref()
+        .map(|team| build_sidebar(store, team))
+        .unwrap_or_default();
+
     let teams = store
         .teams
         .iter()
-        .map(|t| TeamItem {
-            id: t.id.clone(),
-            display_name: t.display_name.clone(),
+        .map(|t| {
+            let (unread, mentions) = if store.current_team.as_deref() == Some(t.id.as_str()) {
+                current_team_badge(&sections)
+            } else {
+                other_team_badge(store, &t.id)
+            };
+            TeamItem {
+                id: t.id.clone(),
+                display_name: t.display_name.clone(),
+                unread,
+                mentions,
+            }
         })
         .collect();
-
-    let channels = store
-        .current_team
-        .as_ref()
-        .and_then(|team| store.team_channels.get(team))
-        .map(|ids| {
-            ids.iter()
-                .filter_map(|id| store.channels.get(id))
-                .filter(|c| c.kind != ChannelType::Unknown)
-                .map(|c| ChannelItem {
-                    id: c.id.clone(),
-                    label: store.channel_label(c),
-                    kind: c.kind,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
 
     let posts = store
         .open_channel
@@ -115,10 +124,11 @@ pub fn build_view(
         connection: conn.clone(),
         teams,
         current_team: store.current_team.clone(),
-        channels,
+        sections,
         open_channel: store.open_channel.clone(),
         posts,
         error: error.map(str::to_string),
+        last_server: None,
     }
 }
 
@@ -173,8 +183,14 @@ mod tests {
             Some("oops"),
         );
         assert_eq!(view.error.as_deref(), Some("oops"));
-        assert_eq!(view.channels.len(), 1);
-        assert_eq!(view.channels[0].label, "Town Square");
+        assert_eq!(
+            view.sections
+                .iter()
+                .map(|s| s.channels.len())
+                .sum::<usize>(),
+            1
+        );
+        assert_eq!(view.sections[0].channels[0].label, "Town Square");
         assert_eq!(view.posts.len(), 2);
         assert_eq!(view.posts[0].id, "p1");
         assert_eq!(view.posts[0].author, "alice");
@@ -204,7 +220,12 @@ mod tests {
             ],
         );
         let view = build_view(&store, &SessionState::Starting, &ConnState::Offline, None);
-        let ids: Vec<&str> = view.channels.iter().map(|c| c.id.as_str()).collect();
+        let ids: Vec<&str> = view
+            .sections
+            .iter()
+            .flat_map(|s| &s.channels)
+            .map(|c| c.id.as_str())
+            .collect();
         assert_eq!(ids, ["a"]);
     }
 }

@@ -1,12 +1,15 @@
 //! The engine: one tokio task that owns all state, turns `Intent`s into REST
 //! and WebSocket work, and publishes `ViewModel` snapshots.
 
-use std::collections::{HashMap, HashSet};
+mod connection;
+mod effects;
+
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mm_api::{ApiError, ChannelType, Client, User, WsConfig, WsConnection, WsEvent, websocket_url};
+use mm_api::{ApiError, Client, User, WsConfig, WsConnection, WsEvent};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::Url;
@@ -14,6 +17,7 @@ use url::Url;
 use crate::session::{SavedSession, TokenStore};
 use crate::store::Store;
 use crate::view::{ConnState, SessionState, ViewModel, build_view};
+use effects::{Throttle, now_ms};
 
 const EXPIRED_NOTICE: &str = "Session expired, please sign in again";
 const WRONG_PASSWORD_NOTICE: &str = "Wrong username or password";
@@ -35,6 +39,10 @@ pub enum Intent {
         text: String,
     },
     Logout,
+    /// The app window gained (`true`) or lost focus.
+    WindowFocused(bool),
+    /// Flip a sidebar category's collapsed flag (category id).
+    ToggleCategory(String),
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -62,6 +70,8 @@ impl fmt::Debug for Intent {
                 .field("text", text)
                 .finish(),
             Intent::Logout => f.write_str("Logout"),
+            Intent::WindowFocused(on) => f.debug_tuple("WindowFocused").field(on).finish(),
+            Intent::ToggleCategory(id) => f.debug_tuple("ToggleCategory").field(id).finish(),
         }
     }
 }
@@ -106,11 +116,18 @@ pub struct EngineConfig {
     pub ws: WsConfig,
     /// Test-only: connect the WebSocket here instead of the server's URL.
     pub ws_url_override: Option<Url>,
+    /// How often to poll DM partners' presence while connected.
+    pub presence_interval: Duration,
+    /// At most one mark-as-read call per channel per this interval.
+    pub mark_viewed_interval: Duration,
+    /// At most one team-unreads refresh per this interval.
+    pub team_unreads_interval: Duration,
 }
 
 impl EngineConfig {
     /// Defaults: 60 posts per page, 1 s to 30 s backoff, default `WsConfig`,
-    /// no WS override.
+    /// no WS override, presence every 60 s, mark-as-read at most every 2 s
+    /// per channel, team unreads at most every 5 s.
     pub fn new(token_store: Arc<dyn TokenStore>) -> EngineConfig {
         EngineConfig {
             token_store,
@@ -118,6 +135,9 @@ impl EngineConfig {
             backoff: Backoff::default(),
             ws: WsConfig::default(),
             ws_url_override: None,
+            presence_interval: Duration::from_secs(60),
+            mark_viewed_interval: Duration::from_secs(2),
+            team_unreads_interval: Duration::from_secs(5),
         }
     }
 }
@@ -143,6 +163,8 @@ enum TimerKind {
     Reconnect,
     /// Retry a failed catch-up while the socket is up.
     CatchUp,
+    /// Presence poll or a throttled call is due.
+    Tick,
 }
 
 enum Event {
@@ -181,6 +203,16 @@ struct Engine {
     /// results seen in the meantime move `Store::newest_seen_at` past the gap.
     catch_up_since: Option<i64>,
     last_view: Option<ViewModel>,
+    /// Server to prefill on the login form; kept across sign-outs.
+    last_server: Option<String>,
+    /// Whether the current socket has said `Hello`.
+    hello_seen: bool,
+    /// Consecutive sockets that closed before `Hello`.
+    drops_before_hello: u32,
+    /// When to poll presence next (only while connected).
+    presence_at: Option<Instant>,
+    view_throttle: Throttle<String>,
+    unreads_throttle: Throttle<()>,
 }
 
 /// Waits for the next WebSocket event, or forever when there is no socket.
@@ -225,6 +257,8 @@ fn describe_send_error(error: &ApiError) -> String {
 impl Engine {
     fn new(config: EngineConfig, out: mpsc::UnboundedSender<Output>) -> Engine {
         Engine {
+            view_throttle: Throttle::new(config.mark_viewed_interval),
+            unreads_throttle: Throttle::new(config.team_unreads_interval),
             config,
             out,
             client: None,
@@ -241,6 +275,10 @@ impl Engine {
             catch_up_attempt: 0,
             catch_up_since: None,
             last_view: None,
+            last_server: None,
+            hello_seen: false,
+            drops_before_hello: 0,
+            presence_at: None,
         }
     }
 
@@ -249,6 +287,7 @@ impl Engine {
         self.startup().await;
         self.emit();
         loop {
+            let tick = self.next_tick();
             let event = tokio::select! {
                 intent = intents.recv() => match intent {
                     Some(intent) => Event::Intent(intent),
@@ -257,6 +296,9 @@ impl Engine {
                 ws = next_ws(&mut self.ws) => Event::Ws(ws),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
                 kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
+                    Event::Timer(kind)
+                }
+                kind = wait_timer(tick.map(|at| (at, TimerKind::Tick))) => {
                     Event::Timer(kind)
                 }
             };
@@ -285,17 +327,19 @@ impl Engine {
                 self.catch_up_timer = None;
                 self.retry_catch_up().await;
             }
+            TimerKind::Tick => self.tick().await,
         }
     }
 
     /// Sends a view snapshot if it differs from the last one sent.
     fn emit(&mut self) {
-        let view = build_view(
+        let mut view = build_view(
             &self.store,
             &self.session,
             &self.conn,
             self.error.as_deref(),
         );
+        view.last_server = self.last_server.clone();
         if self.last_view.as_ref() == Some(&view) {
             return;
         }
@@ -327,6 +371,11 @@ impl Engine {
         self.catch_up_since = None;
         self.error = None;
         self.conn = ConnState::Offline;
+        self.hello_seen = false;
+        self.drops_before_hello = 0;
+        self.presence_at = None;
+        self.view_throttle.clear();
+        self.unreads_throttle.clear();
     }
 
     /// The token was rejected: clear it and ask for a new sign-in.
@@ -372,6 +421,7 @@ impl Engine {
             self.session = SessionState::LoggedOut { notice: None };
             return;
         };
+        self.last_server = Some(saved.server.clone());
         match Client::new(&saved.server) {
             Ok(client) => {
                 self.client = Some(client.with_token(saved.token));
@@ -429,6 +479,8 @@ impl Engine {
             Intent::LoadOlder => self.load_older().await,
             Intent::Send { channel_id, text } => self.send(channel_id, text).await,
             Intent::Logout => self.logout().await,
+            Intent::WindowFocused(focused) => self.window_focused(focused).await,
+            Intent::ToggleCategory(id) => self.toggle_category(id).await,
         }
     }
 
@@ -436,7 +488,10 @@ impl Engine {
         self.reset();
         self.set_session(SessionState::LoggingIn);
         let mut client = match Client::new(server) {
-            Ok(client) => client,
+            Ok(client) => {
+                self.last_server = Some(client.server_url().to_string());
+                client
+            }
             Err(error) => {
                 return self.set_session(SessionState::LoggedOut {
                     notice: Some(describe(&error)),
@@ -490,58 +545,72 @@ impl Engine {
             self.store.current_team = self.store.teams.first().map(|t| t.id.clone());
         }
         self.emit();
-        if let Some(team_id) = self.store.current_team.clone() {
-            self.load_team(&client, &team_id).await?;
-        }
-        self.fetch_missing_users(&client).await?;
         self.error = None;
+        // Only teams and the current team's channels, members and categories
+        // are required; any other failure shows an error and is skipped.
+        if let Some(config) = self.optional(client.client_config().await)? {
+            self.store.crt_server = config.collapsed_threads;
+        }
+        for p in self
+            .optional(client.my_preferences().await)?
+            .unwrap_or_default()
+        {
+            self.store.preferences.insert((p.category, p.name), p.value);
+        }
+        if let Some(team_id) = self.store.current_team.clone() {
+            self.sync_team(&client, &team_id).await?;
+        }
         self.resume_attempt = 0;
+        let opened = self.open_default(&client).await;
+        self.optional(opened)?;
+        self.unreads_throttle.note((), Instant::now());
+        let unreads = self.fetch_team_unreads(&client).await;
+        self.optional(unreads)?;
+        let presence = self.poll_presence(&client).await;
+        self.optional(presence)?;
+        let users = self.fetch_missing_users(&client).await;
+        self.optional(users)?;
         self.emit();
         if self.ws.is_none() && self.timer.is_none() {
+            // Posts between the load and the first `Hello` would be missed.
+            let seen = self.store.newest_seen_at;
+            self.catch_up_since = (seen > 0).then_some(seen);
             self.connect_ws().await;
         }
         Ok(())
     }
 
-    /// Loads a team's channels if needed and opens its first Open channel.
+    /// Loads a team's channels, members and categories if needed, then opens
+    /// its default channel.
     async fn load_team(&mut self, client: &Client, team_id: &str) -> Result<(), ApiError> {
         if !self.store.team_channels.contains_key(team_id) {
-            let channels = client.my_channels(team_id).await?;
-            self.store.set_channels(team_id, channels);
-            self.emit();
+            self.sync_team(client, team_id).await?;
         }
-        let ids = &self.store.team_channels[team_id];
-        let first = ids
-            .iter()
-            .find(|id| {
-                self.store
-                    .channels
-                    .get(*id)
-                    .is_some_and(|c| c.kind == ChannelType::Open)
-            })
-            .or_else(|| {
-                ids.iter().find(|id| {
-                    self.store
-                        .channels
-                        .get(*id)
-                        .is_some_and(|c| c.kind != ChannelType::Unknown)
-                })
-            })
-            .cloned();
-        if let Some(channel_id) = first {
-            self.show_channel(client, channel_id).await?;
-        }
-        Ok(())
+        self.open_default(client).await
     }
 
-    /// Opens a channel and fetches its first page if it was never loaded.
+    /// Opens a channel, marks it read if focused (locally and on the server,
+    /// before the page fetch so a failed fetch can't leave them disagreeing)
+    /// and fetches its first page if it was never loaded.
     async fn show_channel(&mut self, client: &Client, channel_id: String) -> Result<(), ApiError> {
-        self.store.open_channel = Some(channel_id.clone());
+        let prev = self.store.open_channel.replace(channel_id.clone());
+        let prev = prev.filter(|p| *p != channel_id);
+        // An engine-made switch in the background (the open channel went
+        // away) stays unread until the window regains focus.
+        let focused = self.store.focused;
+        if focused {
+            self.store.apply_viewed(&channel_id, now_ms());
+        }
         self.emit();
+        let mut viewed = Ok(());
+        if focused {
+            self.view_throttle.note(channel_id.clone(), Instant::now());
+            viewed = client.view_channel(&channel_id, prev.as_deref()).await;
+        }
         if !self.paging.contains_key(&channel_id) {
             self.fetch_page(client, &channel_id).await?;
         }
-        Ok(())
+        viewed
     }
 
     /// Fetches the channel's next history page; marks it exhausted when empty.
@@ -584,7 +653,9 @@ impl Engine {
         self.emit();
         let result = async {
             self.load_team(&client, &team_id).await?;
-            self.fetch_missing_users(&client).await
+            self.fetch_missing_users(&client).await?;
+            // The team just left now shows the server's badge.
+            self.refresh_team_unreads(&client).await.map(|_| ())
         }
         .await;
         self.rest_done(result);
@@ -629,7 +700,9 @@ impl Engine {
         };
         match client.create_post(&channel_id, &text, None).await {
             Ok(post) => {
-                self.store.upsert_post(post);
+                if self.store.upsert_post(post.clone()) {
+                    self.store.apply_posted(&post, &[]);
+                }
                 self.emit();
                 let _ = self.out.send(Output::SendOk);
             }
@@ -666,138 +739,6 @@ impl Engine {
         self.reset();
         self.set_session(SessionState::LoggedOut { notice: None });
     }
-
-    async fn connect_ws(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if self.reconnect_attempt == 0 {
-            self.set_conn(ConnState::Connecting);
-        }
-        let Some(token) = client.token() else {
-            return self.expire();
-        };
-        let url = match &self.config.ws_url_override {
-            Some(url) => url.clone(),
-            None => websocket_url(client.server_url()),
-        };
-        match WsConnection::connect_url_with(&url, token, self.config.ws).await {
-            Ok(ws) => self.ws = Some(ws),
-            // The upgrade was refused with a 401: same as a REST 401.
-            Err(ApiError::Unauthorized) => self.expire(),
-            Err(error) => {
-                tracing::warn!(%error, "websocket connect failed");
-                self.connection_lost();
-            }
-        }
-    }
-
-    /// Drops the socket and schedules a reconnect with the backoff.
-    fn connection_lost(&mut self) {
-        self.ws = None;
-        let seen = self.store.newest_seen_at;
-        self.catch_up_since = Some(self.catch_up_since.map_or(seen, |since| since.min(seen)));
-        // The next `Hello` catches up; a pending retry is moot.
-        self.catch_up_timer = None;
-        self.reconnect_attempt += 1;
-        let attempt = self.reconnect_attempt;
-        let delay = self.config.backoff.delay(attempt);
-        tracing::info!(attempt, ?delay, "websocket down; reconnecting");
-        self.timer = Some((Instant::now() + delay, TimerKind::Reconnect));
-        self.set_conn(ConnState::Reconnecting { attempt });
-    }
-
-    async fn handle_ws(&mut self, event: Option<Result<WsEvent, ApiError>>) {
-        let event = match event {
-            Some(Ok(event)) => event,
-            Some(Err(ApiError::Decode(error))) => {
-                tracing::warn!(%error, "ignoring undecodable websocket frame");
-                return;
-            }
-            Some(Err(error)) => {
-                tracing::warn!(%error, "websocket error");
-                return self.connection_lost();
-            }
-            None => return self.connection_lost(),
-        };
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let result = match event {
-            WsEvent::Hello { .. } => {
-                self.reconnect_attempt = 0;
-                self.catch_up_attempt = 0;
-                self.error = None;
-                self.set_conn(ConnState::Connected);
-                self.run_catch_up(&client).await
-            }
-            WsEvent::Posted(post) | WsEvent::PostEdited(post) | WsEvent::PostDeleted(post) => {
-                self.store.upsert_post(post);
-                self.emit();
-                self.fetch_missing_users(&client).await
-            }
-            WsEvent::Other(_) => Ok(()),
-        };
-        if let Err(error) = result {
-            self.rest_failed(error);
-        }
-    }
-
-    /// The catch-up retry timer fired: try again if the socket is still up.
-    async fn retry_catch_up(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if self.ws.is_none() || self.conn != ConnState::Connected {
-            return;
-        }
-        if let Err(error) = self.run_catch_up(&client).await {
-            self.rest_failed(error);
-        }
-    }
-
-    /// Catches up from `catch_up_since`, if set. Clears the mark on success;
-    /// on failure keeps it and schedules a retry with the backoff.
-    async fn run_catch_up(&mut self, client: &Client) -> Result<(), ApiError> {
-        let Some(since) = self.catch_up_since else {
-            return Ok(());
-        };
-        if since == 0 {
-            // Nothing was loaded before the drop, so nothing can be missing.
-            self.catch_up_since = None;
-            return Ok(());
-        }
-        match self.catch_up(client, since).await {
-            Ok(()) => {
-                self.catch_up_since = None;
-                self.catch_up_attempt = 0;
-                self.error = None;
-                Ok(())
-            }
-            Err(error) => {
-                self.catch_up_attempt += 1;
-                let delay = self.config.backoff.delay(self.catch_up_attempt);
-                tracing::warn!(%error, ?delay, "catch-up failed; will retry");
-                self.catch_up_timer = Some(Instant::now() + delay);
-                Err(error)
-            }
-        }
-    }
-
-    /// Fetches posts created since `since`, for every channel with loaded
-    /// posts.
-    async fn catch_up(&mut self, client: &Client, since: i64) -> Result<(), ApiError> {
-        let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
-        channels.extend(self.store.channel_posts.keys().cloned());
-        let mut channels: Vec<String> = channels.into_iter().collect();
-        channels.sort();
-        for channel_id in channels {
-            let list = client.channel_posts_since(&channel_id, since).await?;
-            self.store.merge_post_list(&channel_id, list);
-        }
-        self.emit();
-        self.fetch_missing_users(client).await
-    }
 }
 
 #[cfg(test)]
@@ -819,6 +760,10 @@ mod tests {
         assert!(s.contains("alice") && s.contains("mm.example.com"), "{s}");
         let s = format!("{:?}", Intent::OpenChannel("c1".into()));
         assert_eq!(s, r#"OpenChannel("c1")"#);
+        let s = format!("{:?}", Intent::WindowFocused(true));
+        assert_eq!(s, "WindowFocused(true)");
+        let s = format!("{:?}", Intent::ToggleCategory("cat".into()));
+        assert_eq!(s, r#"ToggleCategory("cat")"#);
     }
 
     #[test]

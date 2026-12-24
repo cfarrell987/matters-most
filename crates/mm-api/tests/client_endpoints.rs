@@ -88,7 +88,8 @@ async fn my_channels_decodes() {
             kind: ChannelType::Private,
             name: "n".into(),
             display_name: "N".into(),
-            last_post_at: 9
+            last_post_at: 9,
+            ..Default::default()
         }]
     );
 }

@@ -54,3 +54,66 @@ fn unknown_channel_type_does_not_fail_the_list() {
         ]
     );
 }
+
+#[test]
+fn categories_deserialize_live_shape() {
+    let c: SidebarCategories = serde_json::from_str(&fixture("categories.json")).unwrap();
+    let kinds: Vec<_> = c.categories.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            CategoryType::Favorites,
+            CategoryType::Channels,
+            CategoryType::DirectMessages
+        ]
+    );
+    let sortings: Vec<_> = c.categories.iter().map(|c| c.sorting.as_str()).collect();
+    assert_eq!(sortings, ["", "", "recent"]);
+    assert_eq!(c.order.len(), 3);
+    assert_eq!(c.order[0], c.categories[0].id);
+    assert_eq!(c.categories[2].channel_ids.len(), 1);
+}
+
+#[test]
+fn unknown_category_type_is_unknown() {
+    let k: CategoryType = serde_json::from_str("\"something_new\"").unwrap();
+    assert_eq!(k, CategoryType::Unknown);
+}
+
+#[test]
+fn category_without_type_is_unknown() {
+    let c: SidebarCategory = serde_json::from_str(r#"{"id": "cat1"}"#).unwrap();
+    assert_eq!(c.kind, CategoryType::Unknown);
+    assert_eq!(CategoryType::default(), CategoryType::Unknown);
+}
+
+#[test]
+fn category_roundtrips_with_type_field() {
+    let c: SidebarCategories = serde_json::from_str(&fixture("categories.json")).unwrap();
+    let v = serde_json::to_value(&c.categories[1]).unwrap();
+    assert_eq!(v["type"], "channels");
+    assert!(v.get("kind").is_none());
+    let back: SidebarCategory = serde_json::from_value(v).unwrap();
+    assert_eq!(back, c.categories[1]);
+}
+
+#[test]
+fn channel_member_deserializes_live_shape() {
+    let m: ChannelMember = serde_json::from_str(&fixture("channel_member.json")).unwrap();
+    assert_eq!(m.channel_id, "1cxo4omcnbg4mdp3osoq54ybcc");
+    assert_eq!(m.mention_count, 1);
+    assert_eq!(m.mention_count_root, 1);
+    assert_eq!(m.notify_props.mark_unread, "all");
+}
+
+#[test]
+fn channel_has_unread_counters() {
+    let c: Channel = serde_json::from_str(
+        r#"{"id":"c1","total_msg_count":9,"total_msg_count_root":4,"last_root_post_at":77,"delete_at":0}"#,
+    )
+    .unwrap();
+    assert_eq!(c.total_msg_count, 9);
+    assert_eq!(c.total_msg_count_root, 4);
+    assert_eq!(c.last_root_post_at, 77);
+    assert_eq!(c.delete_at, 0);
+}

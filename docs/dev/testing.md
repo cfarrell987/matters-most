@@ -82,6 +82,23 @@ localhost still works while it is off the bridge network).
 | Revoke alice's sessions, restart: expired notice | PASS | "Session expired, please sign in again"; keychain entry cleared. Known gap: the already-running app kept showing "Connected" after the revoke until restarted |
 | Sign out: keychain entry gone | PASS | `secret-tool search --all service matters-most` → nothing |
 
+## Plan 2 smoke results
+
+2026-12-24, release build at b9066ad, alice against the 11.4 preview server, driven with xdotool.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| Sidebar shows Favorites, Channels, Direct Messages in server order | PASS | Headers uppercase with chevrons; DM partner dots coloured from status (admin is DND, so red) |
+| Admin mentions alice in an unopened channel: bold row, "1" pill, team badge | PASS | Town Square bold with 1; team badge 4 → 5 |
+| Opening the channel clears both | PASS | Row normal; team badge back to the sum of the remaining mentions |
+| Favourite a channel via the categories API (as the web UI does): moves live | PASS | Town Square moved into Favorites within ~2 s; restored afterwards |
+| A new user (bob) starts a DM: appears with label, presence and pill | PASS | "bob" in Direct Messages with 1, team badge 6; dot turned green after the next presence poll |
+| Collapsing a category persists across restart | PASS | Server category `collapsed: true`; still collapsed after relaunch |
+| Collapsed category still shows open/unread channels | PASS (after fix 24e3790) | Initially FAILED: the view hid every row of a collapsed section. Rechecked: Channels collapsed with Town Square open keeps the row |
+| Window unfocused: post in the open channel leaves it bold; focusing clears it | PASS | Checked with Channels expanded |
+| Cut the server off (`docker network disconnect`), mention alice in unopened Off-Topic, reconnect: row bold with pill | PASS (after fix 9557159) | Off-Topic bold with 1, team badge 1, "Connected"; DM mentions no longer counted on the team badge (ruling R3) |
+| Revoke alice's sessions while running: login screen, server prefilled | PASS | Expired notice 46 s after the revoke (three drops before Hello, then `users/me` → 401); server field prefilled. Fixes the Plan 1 known gap |
+
 ## RSS baseline
 
 Idle RSS after 2 minutes with town-square open (`ps -o rss= -p <pid>`). Starting
@@ -91,3 +108,4 @@ point for the ~150 MB target, not a gate.
 |------|-------|----------|
 | 2026-12-24 | release, 24b3d09 + live tests | 82,544 (Off-Topic open, 129 s idle) |
 | 2026-12-24 | release, login screen only | 78,468 |
+| 2026-12-24 | release, b9066ad (Plan 2 sidebar) | 91,238 (Town Square open, 30 s idle; PSS 48.5 MB) |

@@ -3,9 +3,10 @@
 
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
-use iced::widget::{button, column, container, row, rule, scrollable, text, text_input};
-use iced::{Center, Element, Fill, Font, Length};
-use mm_core::{ConnState, PostItem, ViewModel};
+use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
+use iced::{Center, Color, Element, Fill, Font, Length, Theme};
+use mm_api::ChannelType;
+use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
 
 use crate::app::Message;
 
@@ -45,6 +46,71 @@ pub fn initials(name: &str) -> String {
 /// near the top.
 pub fn near_top(relative_y: f32) -> bool {
     relative_y >= 1.0 - TOP_THRESHOLD
+}
+
+/// Text of a mention pill; `None` when there is nothing to show.
+pub fn mention_pill_text(mentions: i64) -> Option<String> {
+    match mentions {
+        n if n <= 0 => None,
+        1..=99 => Some(mentions.to_string()),
+        _ => Some("99+".to_string()),
+    }
+}
+
+/// A channel label is bold only when it has unread posts and is not muted.
+pub fn row_bold(unread: bool, muted: bool) -> bool {
+    unread && !muted
+}
+
+/// Section header text: uppercase title with a chevron for its state.
+pub fn section_header_text(section: &SidebarSection) -> String {
+    let chevron = if section.collapsed { '▸' } else { '▾' };
+    format!("{chevron} {}", section.title.to_uppercase())
+}
+
+/// Glyph in front of a channel label; Direct channels get a presence dot instead.
+fn kind_glyph(kind: &ChannelType) -> &'static str {
+    match kind {
+        ChannelType::Private => "◈",
+        ChannelType::Group => "◎",
+        _ => "#",
+    }
+}
+
+fn bold() -> Font {
+    Font {
+        weight: Weight::Bold,
+        ..Font::DEFAULT
+    }
+}
+
+fn pill<'a>(label: String) -> Element<'a, Message> {
+    container(text(label).size(12).style(|theme: &Theme| text::Style {
+        color: Some(theme.extended_palette().danger.base.text),
+    }))
+    .padding([0, 6])
+    .style(|theme: &Theme| {
+        container::Style::default()
+            .background(theme.extended_palette().danger.base.color)
+            .border(iced::border::rounded(8))
+    })
+    .into()
+}
+
+fn presence_dot<'a>(presence: Option<Presence>) -> Element<'a, Message> {
+    let (glyph, pick): (&str, fn(&Theme) -> Color) = match presence {
+        Some(Presence::Online) => ("●", |t| t.extended_palette().success.base.color),
+        Some(Presence::Away) => ("●", |t| t.extended_palette().warning.base.color),
+        Some(Presence::Dnd) => ("●", |t| t.extended_palette().danger.base.color),
+        _ => ("○", |t| t.extended_palette().background.strong.color),
+    };
+    text(glyph)
+        .size(12)
+        .width(Length::Fixed(14.0))
+        .style(move |theme: &Theme| text::Style {
+            color: Some(pick(theme)),
+        })
+        .into()
 }
 
 pub fn connection_label(conn: &ConnState) -> String {
@@ -91,14 +157,21 @@ pub fn view<'a>(
     column![body, rule::horizontal(1), footer(vm, send_error)].into()
 }
 
-fn teams(vm: &ViewModel) -> Element<'_, Message> {
-    let buttons = vm.teams.iter().map(|team| {
-        let current = vm.current_team.as_deref() == Some(team.id.as_str());
-        button(
-            text(initials(&team.display_name))
-                .align_x(Center)
-                .width(Fill),
-        )
+fn team_button<'a>(vm: &'a ViewModel, team: &'a TeamItem) -> Element<'a, Message> {
+    let current = vm.current_team.as_deref() == Some(team.id.as_str());
+    let mut content = row![
+        text(initials(&team.display_name))
+            .align_x(Center)
+            .width(Fill)
+    ]
+    .align_y(Center)
+    .spacing(2);
+    if let Some(label) = mention_pill_text(team.mentions) {
+        content = content.push(pill(label));
+    } else if team.unread {
+        content = content.push(text("●").size(8));
+    }
+    button(content)
         .width(Fill)
         .style(if current {
             button::primary
@@ -107,23 +180,68 @@ fn teams(vm: &ViewModel) -> Element<'_, Message> {
         })
         .on_press(Message::TeamClicked(team.id.clone()))
         .into()
-    });
+}
+
+fn teams(vm: &ViewModel) -> Element<'_, Message> {
+    let buttons = vm.teams.iter().map(|team| team_button(vm, team));
     container(scrollable(column(buttons).spacing(6).padding(6)).height(Fill))
         .width(Length::Fixed(TEAM_COLUMN_WIDTH))
         .height(Fill)
         .into()
 }
 
-fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
-    let channels = vm.channels.iter().map(|channel| {
-        let open = vm.open_channel.as_deref() == Some(channel.id.as_str());
-        button(text(&channel.label))
-            .width(Fill)
-            .style(if open { button::primary } else { button::text })
-            .on_press(Message::ChannelClicked(channel.id.clone()))
+fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, Message> {
+    let open = vm.open_channel.as_deref() == Some(channel.id.as_str());
+    let prefix: Element<'a, Message> = if channel.kind == ChannelType::Direct {
+        presence_dot(channel.presence)
+    } else {
+        text(kind_glyph(&channel.kind))
+            .width(Length::Fixed(14.0))
             .into()
-    });
-    let list = scrollable(column(channels).spacing(2).padding(6)).height(Fill);
+    };
+    let mut label = text(&channel.label);
+    if row_bold(channel.unread, channel.muted) {
+        label = label.font(bold());
+    }
+    if channel.muted && !open {
+        label = label.style(text::secondary);
+    }
+    let mut content = row![prefix, label].spacing(6).align_y(Center);
+    if let Some(p) = mention_pill_text(channel.mentions) {
+        content = content.push(Space::new().width(Fill)).push(pill(p));
+    }
+    button(content)
+        .width(Fill)
+        .style(if open { button::primary } else { button::text })
+        .on_press(Message::ChannelClicked(channel.id.clone()))
+        .into()
+}
+
+/// A section's channel rows. Collapsed or not, every channel the core kept
+/// is shown: it already trimmed a collapsed section to unread, mentioned and
+/// open channels.
+fn rows<'a>(vm: &'a ViewModel, section: &'a SidebarSection) -> Vec<Element<'a, Message>> {
+    section
+        .channels
+        .iter()
+        .map(|c| channel_row(vm, c))
+        .collect()
+}
+
+fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
+    let mut list = column![].spacing(2).padding(6);
+    for section in &vm.sections {
+        list = list.push(
+            button(text(section_header_text(section)).size(12).font(bold()))
+                .width(Fill)
+                .style(button::text)
+                .on_press(Message::CategoryClicked(section.id.clone())),
+        );
+        for row in rows(vm, section) {
+            list = list.push(row);
+        }
+    }
+    let list = scrollable(list).height(Fill);
     let sign_out = button(text("Sign out"))
         .style(button::secondary)
         .on_press(Message::LogoutClicked);
@@ -138,7 +256,12 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     let label = vm
         .open_channel
         .as_deref()
-        .and_then(|id| vm.channels.iter().find(|c| c.id == id))
+        .and_then(|id| {
+            vm.sections
+                .iter()
+                .flat_map(|s| &s.channels)
+                .find(|c| c.id == id)
+        })
         .map(|c| c.label.as_str())
         .unwrap_or("");
     let header = container(text(label).size(18).font(Font {
@@ -231,6 +354,69 @@ mod tests {
         assert_eq!(initials("ops"), "OP");
         assert_eq!(initials("x"), "X");
         assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn mention_pill_text_caps_at_99() {
+        assert_eq!(mention_pill_text(0), None);
+        assert_eq!(mention_pill_text(5), Some("5".into()));
+        assert_eq!(mention_pill_text(99), Some("99".into()));
+        assert_eq!(mention_pill_text(150), Some("99+".into()));
+    }
+
+    #[test]
+    fn row_style_bold_only_when_unread_and_not_muted() {
+        assert!(row_bold(true, false));
+        assert!(!row_bold(true, true));
+        assert!(!row_bold(false, false));
+        assert!(!row_bold(false, true));
+    }
+
+    #[test]
+    fn section_header_shows_chevron_and_uppercase() {
+        let mut s = SidebarSection {
+            id: "c".into(),
+            title: "Channels".into(),
+            collapsed: false,
+            channels: vec![],
+        };
+        assert_eq!(section_header_text(&s), "▾ CHANNELS");
+        s.collapsed = true;
+        assert_eq!(section_header_text(&s), "▸ CHANNELS");
+    }
+
+    #[test]
+    fn collapsed_section_still_renders_the_channels_core_kept() {
+        // The core already trimmed a collapsed section to unread, mentioned
+        // and open channels; the view shows all of them.
+        let section = SidebarSection {
+            id: "c".into(),
+            title: "Channels".into(),
+            collapsed: true,
+            channels: vec![ChannelItem {
+                id: "c1".into(),
+                label: "Town Square".into(),
+                kind: ChannelType::Open,
+                unread: false,
+                mentions: 0,
+                muted: false,
+                presence: None,
+            }],
+        };
+        let vm = ViewModel {
+            session: mm_core::SessionState::LoggedIn {
+                username: "alice".into(),
+            },
+            connection: ConnState::Connected,
+            teams: vec![],
+            current_team: None,
+            sections: vec![section.clone()],
+            last_server: None,
+            open_channel: Some("c1".into()),
+            posts: vec![],
+            error: None,
+        };
+        assert_eq!(rows(&vm, &section).len(), 1);
     }
 
     #[test]

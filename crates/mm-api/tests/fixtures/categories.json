@@ -1,0 +1,51 @@
+{
+    "categories": [
+        {
+            "id": "favorites_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec",
+            "user_id": "7k9c8zo8zi8stpg1ou3yxhonda",
+            "team_id": "qix8pxf6g3duxexsw4y6dkdnec",
+            "sort_order": 0,
+            "sorting": "",
+            "type": "favorites",
+            "display_name": "Favorites",
+            "muted": false,
+            "collapsed": false,
+            "channel_ids": [
+                "c3yu58j7ppfzxcxdkpfuy8omsy"
+            ]
+        },
+        {
+            "id": "channels_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec",
+            "user_id": "7k9c8zo8zi8stpg1ou3yxhonda",
+            "team_id": "qix8pxf6g3duxexsw4y6dkdnec",
+            "sort_order": 10,
+            "sorting": "",
+            "type": "channels",
+            "display_name": "Channels",
+            "muted": false,
+            "collapsed": false,
+            "channel_ids": [
+                "zojto635tbgh8r6fcangxt771o"
+            ]
+        },
+        {
+            "id": "direct_messages_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec",
+            "user_id": "7k9c8zo8zi8stpg1ou3yxhonda",
+            "team_id": "qix8pxf6g3duxexsw4y6dkdnec",
+            "sort_order": 20,
+            "sorting": "recent",
+            "type": "direct_messages",
+            "display_name": "Direct Messages",
+            "muted": false,
+            "collapsed": false,
+            "channel_ids": [
+                "1cxo4omcnbg4mdp3osoq54ybcc"
+            ]
+        }
+    ],
+    "order": [
+        "favorites_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec",
+        "channels_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec",
+        "direct_messages_7k9c8zo8zi8stpg1ou3yxhonda_qix8pxf6g3duxexsw4y6dkdnec"
+    ]
+}

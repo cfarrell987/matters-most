@@ -49,6 +49,10 @@ pub struct Channel {
     pub name: String,
     pub display_name: String,
     pub last_post_at: i64,
+    pub total_msg_count: i64,
+    pub total_msg_count_root: i64,
+    pub last_root_post_at: i64,
+    pub delete_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -82,4 +86,96 @@ pub struct ApiErrorBody {
     pub id: String,
     pub message: String,
     pub status_code: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum CategoryType {
+    #[serde(rename = "custom")]
+    Custom,
+    #[serde(rename = "favorites")]
+    Favorites,
+    #[serde(rename = "channels")]
+    Channels,
+    #[serde(rename = "direct_messages")]
+    DirectMessages,
+    /// A category type this client does not know, or none at all.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Sent back verbatim on update, so `kind` serializes as `"type"`.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SidebarCategory {
+    pub id: String,
+    pub user_id: String,
+    pub team_id: String,
+    #[serde(rename = "type")]
+    pub kind: CategoryType,
+    pub display_name: String,
+    pub sorting: String,
+    pub sort_order: i64,
+    pub muted: bool,
+    pub collapsed: bool,
+    pub channel_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SidebarCategories {
+    pub categories: Vec<SidebarCategory>,
+    pub order: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChannelNotifyProps {
+    pub mark_unread: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ChannelMember {
+    pub channel_id: String,
+    pub user_id: String,
+    pub last_viewed_at: i64,
+    pub msg_count: i64,
+    pub mention_count: i64,
+    pub msg_count_root: i64,
+    pub mention_count_root: i64,
+    pub notify_props: ChannelNotifyProps,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TeamUnread {
+    pub team_id: String,
+    pub msg_count: i64,
+    pub mention_count: i64,
+    pub msg_count_root: i64,
+    pub mention_count_root: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Preference {
+    pub user_id: String,
+    pub category: String,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UserStatus {
+    pub user_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    #[serde(rename = "CollapsedThreads")]
+    pub collapsed_threads: String,
 }
