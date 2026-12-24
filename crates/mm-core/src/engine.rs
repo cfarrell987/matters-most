@@ -589,18 +589,20 @@ impl Engine {
         self.open_default(client).await
     }
 
-    /// Opens a channel, marks it read (locally and on the server) and fetches
+    /// Opens a channel, marks it read (locally and on the server, before the
+    /// page fetch so a failed fetch can't leave them disagreeing) and fetches
     /// its first page if it was never loaded.
     async fn show_channel(&mut self, client: &Client, channel_id: String) -> Result<(), ApiError> {
         let prev = self.store.open_channel.replace(channel_id.clone());
         let prev = prev.filter(|p| *p != channel_id);
         self.store.apply_viewed(&channel_id, now_ms());
         self.emit();
+        self.view_throttle.note(channel_id.clone(), Instant::now());
+        let viewed = client.view_channel(&channel_id, prev.as_deref()).await;
         if !self.paging.contains_key(&channel_id) {
             self.fetch_page(client, &channel_id).await?;
         }
-        self.view_throttle.note(channel_id.clone(), Instant::now());
-        client.view_channel(&channel_id, prev.as_deref()).await
+        viewed
     }
 
     /// Fetches the channel's next history page; marks it exhausted when empty.

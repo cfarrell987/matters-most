@@ -1621,3 +1621,75 @@ async fn hello_runs_even_if_catch_up_fails() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn failing_presence_does_not_block_sign_in() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let mut channels = workspace_channels();
+    channels.push(dm("d_bob", "u_bob"));
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(channels))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(STATUS_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert_eq!(titles(&v), ["Channels", "Direct Messages"]);
+    assert!(find_item(&v, "d_bob").is_some());
+    assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+}
+
+#[tokio::test]
+async fn failing_client_config_is_retried_on_hello_and_401_still_expires() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/config/client"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/config/client"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| v.connection == ConnState::Connected).await;
+    // The retry on `Hello` gets a 401: the session expires.
+    let v = until_view(&mut rx, |v| !logged_in(v)).await;
+    assert_eq!(
+        v.session,
+        SessionState::LoggedOut {
+            notice: Some(EXPIRED.into())
+        }
+    );
+}
+
+#[tokio::test]
+async fn failed_page_fetch_still_marks_channel_viewed() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_aaa/posts"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::OpenChannel("c_aaa".into())).unwrap();
+    until_view(&mut rx, |v| v.error.is_some()).await;
+    wait_requests(&h.server, 1, view_of("c_aaa")).await;
+}
