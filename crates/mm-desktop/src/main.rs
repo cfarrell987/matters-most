@@ -3,6 +3,7 @@ mod bridge;
 mod login;
 mod main_view;
 mod rich_view;
+mod virtual_list;
 
 use iced::Subscription;
 use tracing_subscriber::EnvFilter;

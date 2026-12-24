@@ -1,16 +1,18 @@
 //! Application state and the `update` / `view` entry points iced calls.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use iced::theme::{Base, Mode};
-use iced::{Element, Task, Theme};
-use mm_core::{ConnState, Intent, Output, SessionState, ViewModel};
+use iced::{Element, Size, Task, Theme};
+use mm_core::{ConnState, Intent, MediaKey, Output, SessionState, ViewModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::login::{self, LoginForm};
 use crate::main_view;
 use crate::rich_view::{ImageHandles, safe_link};
+use crate::virtual_list::Measured;
 
 pub struct App {
     intents: Option<UnboundedSender<Intent>>,
@@ -29,6 +31,12 @@ pub struct App {
     images: ImageHandles,
     /// Rich text needs concrete colours, so the app owns the theme.
     theme: Theme,
+    /// Posts of the open channel near the viewport (reported by sensors).
+    visible: HashSet<String>,
+    /// Last measured height of each post that has been on screen.
+    heights: HashMap<String, f32>,
+    /// Posts whose media was already requested; cleared with the channel.
+    media_requested: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -54,6 +62,13 @@ pub enum Message {
     ChannelLinkClicked(String),
     /// The OS light/dark preference, at start-up and when it changes.
     SystemTheme(Mode),
+    /// A post's sensor saw it come near the viewport, with its size.
+    PostShown(String, Size),
+    /// A visible post changed size.
+    PostResized(String, Size),
+    PostHidden(String),
+    /// Collapsed posts came back near the viewport: render them in full again.
+    SpacerShown(Vec<String>),
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -80,6 +95,14 @@ impl fmt::Debug for Message {
             Message::LinkClicked(s) => f.debug_tuple("LinkClicked").field(s).finish(),
             Message::ChannelLinkClicked(s) => f.debug_tuple("ChannelLinkClicked").field(s).finish(),
             Message::SystemTheme(m) => f.debug_tuple("SystemTheme").field(m).finish(),
+            Message::PostShown(id, size) => {
+                f.debug_tuple("PostShown").field(id).field(size).finish()
+            }
+            Message::PostResized(id, size) => {
+                f.debug_tuple("PostResized").field(id).field(size).finish()
+            }
+            Message::PostHidden(id) => f.debug_tuple("PostHidden").field(id).finish(),
+            Message::SpacerShown(ids) => f.debug_tuple("SpacerShown").field(&ids.len()).finish(),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -114,6 +137,9 @@ impl App {
             focused: true,
             images: ImageHandles::default(),
             theme: Theme::default(Mode::None),
+            visible: HashSet::new(),
+            heights: HashMap::new(),
+            media_requested: HashSet::new(),
         }
     }
 
@@ -175,6 +201,33 @@ impl App {
             }
             Message::ChannelLinkClicked(name) => self.send(Intent::OpenChannelByName(name)),
             Message::SystemTheme(mode) => self.theme = Theme::default(mode),
+            Message::PostShown(id, size) => {
+                self.heights.insert(id.clone(), size.height);
+                if self.media_requested.insert(id.clone()) {
+                    let media: Vec<MediaKey> = self
+                        .view
+                        .posts
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.media.clone())
+                        .unwrap_or_default();
+                    if !media.is_empty() {
+                        self.send(Intent::LoadMedia(media));
+                    }
+                }
+                self.visible.insert(id);
+            }
+            Message::PostResized(id, size) => {
+                self.heights.insert(id, size.height);
+            }
+            Message::PostHidden(id) => {
+                self.visible.remove(&id);
+            }
+            Message::SpacerShown(ids) => {
+                for id in &ids {
+                    self.heights.remove(id);
+                }
+            }
             Message::Noop => {}
         }
         Task::none()
@@ -214,6 +267,9 @@ impl App {
         }
         if old.open_channel != new.open_channel {
             self.send_error = None;
+            self.visible.clear();
+            self.heights.clear();
+            self.media_requested.clear();
         }
     }
 
@@ -283,6 +339,10 @@ impl App {
                 self.send_error.as_deref(),
                 &self.images,
                 &self.theme,
+                Measured {
+                    visible: &self.visible,
+                    heights: &self.heights,
+                },
             ),
         }
     }
@@ -291,6 +351,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_core::PostItem;
     use tokio::sync::mpsc::{self, UnboundedReceiver};
 
     fn logged_in_view() -> ViewModel {
@@ -651,6 +712,70 @@ mod tests {
         let (mut app, mut rx) = app_with(logged_in_view());
         let _ = app.update(Message::LinkClicked("javascript:alert(1)".into()));
         assert!(rx.try_recv().is_err());
+    }
+
+    fn shown(id: &str, h: f32) -> Message {
+        Message::PostShown(id.into(), Size::new(300.0, h))
+    }
+
+    #[test]
+    fn channel_switch_clears_visibility() {
+        let (mut app, _rx) = app_with(logged_in_view());
+        let _ = app.update(shown("p1", 40.0));
+        assert!(app.visible.contains("p1"));
+        assert_eq!(app.heights.get("p1"), Some(&40.0));
+
+        // The same channel keeps what was measured.
+        let _ = app.update(Message::Engine(Output::View(Arc::new(logged_in_view()))));
+        assert!(app.visible.contains("p1"));
+
+        let other = ViewModel {
+            open_channel: Some("c2".into()),
+            ..logged_in_view()
+        };
+        let _ = app.update(Message::Engine(Output::View(Arc::new(other))));
+        assert!(app.visible.is_empty());
+        assert!(app.heights.is_empty());
+        assert!(app.media_requested.is_empty());
+    }
+
+    #[test]
+    fn post_shown_requests_media_once() {
+        let key = MediaKey::External("https://e.com/i.png".into());
+        let view = ViewModel {
+            posts: vec![PostItem {
+                id: "p1".into(),
+                author: "a".into(),
+                create_at: 0,
+                body: Arc::new(mm_core::rich_post(&Default::default())),
+                continuation: false,
+                is_system: false,
+                media: vec![key.clone()],
+            }],
+            ..logged_in_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(shown("p1", 40.0));
+        let _ = app.update(Message::PostHidden("p1".into()));
+        let _ = app.update(shown("p1", 40.0));
+        match rx.try_recv() {
+            Ok(Intent::LoadMedia(keys)) => assert_eq!(keys, [key]),
+            other => panic!("expected LoadMedia, got {other:?}"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn post_without_media_sends_nothing_and_resize_hide_track_state() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(shown("p1", 40.0));
+        let _ = app.update(Message::PostResized("p1".into(), Size::new(300.0, 90.0)));
+        assert_eq!(app.heights.get("p1"), Some(&90.0));
+        let _ = app.update(Message::PostHidden("p1".into()));
+        assert!(!app.visible.contains("p1"));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::SpacerShown(vec!["p1".into()]));
+        assert!(!app.heights.contains_key("p1"));
     }
 
     #[test]

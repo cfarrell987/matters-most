@@ -186,6 +186,7 @@ fn post_body_builds_every_block_kind() {
         body: Arc::new(rich),
         continuation: false,
         is_system: false,
+        media: vec![],
     };
     let vm = mm_core::ViewModel {
         session: mm_core::SessionState::Starting,

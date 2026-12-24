@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mm_api::ChannelType;
 
 use crate::media::MediaState;
-use crate::rich::{MediaKey, RichPost};
+use crate::rich::{MediaKey, RichPost, media_keys};
 use crate::sidebar::{
     Presence, SidebarSection, build_sidebar, current_team_badge, other_team_badge,
 };
@@ -61,6 +61,9 @@ pub struct PostItem {
     /// apart: the row may drop its header.
     pub continuation: bool,
     pub is_system: bool,
+    /// Images the post can show, for `Intent::LoadMedia`. Derived from the
+    /// parsed body on each build (a walk over its blocks, no re-parse).
+    pub media: Vec<MediaKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +145,7 @@ pub fn build_view(
             body: Arc::clone(body),
             continuation,
             is_system,
+            media: media_keys(body),
         });
     }
 
@@ -290,6 +294,18 @@ mod tests {
         let (one, two) = (build(), build());
         assert!(Arc::ptr_eq(&one.posts[0].body, &two.posts[0].body));
         assert!(Arc::ptr_eq(&one.posts[0].body, &store.rich["a"]));
+    }
+
+    #[test]
+    fn post_item_carries_media_keys() {
+        let mut with_image = post_at("a", "u1", 1, "");
+        with_image.message = "![x](https://e.com/i.png)".into();
+        let view = view_of(vec![with_image, post_at("b", "u1", 2, "")]);
+        assert_eq!(
+            view.posts[0].media,
+            [MediaKey::External("https://e.com/i.png".into())]
+        );
+        assert!(view.posts[1].media.is_empty());
     }
 
     #[test]

@@ -3,7 +3,9 @@
 
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
-use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
+use iced::widget::{
+    Space, button, column, container, row, rule, scrollable, sensor, text, text_input,
+};
 use iced::{Center, Color, Element, Fill, Font, Length, Theme};
 use mm_api::ChannelType;
 use mm_core::markdown::Block;
@@ -11,11 +13,21 @@ use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamIt
 
 use crate::app::Message;
 use crate::rich_view::{ImageHandles, post_body};
+use crate::virtual_list::{Measured, Slot, plan_ranges};
 
 const TEAM_COLUMN_WIDTH: f32 = 56.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
 /// Within this relative distance of the top, scrolling asks for older posts.
 const TOP_THRESHOLD: f32 = 0.02;
+/// Gap between message rows; a spacer for several posts adds back the gaps
+/// it swallowed.
+const ROW_SPACING: f32 = 8.0;
+/// A post counts as visible this far outside the viewport, so media loads
+/// and rows expand before they scroll into sight.
+const ANTICIPATE: f32 = 600.0;
+/// Collapsed spacers re-expand only when nearly on screen, so every post
+/// they stand for lies inside [`ANTICIPATE`] and reports itself.
+const SPACER_ANTICIPATE: f32 = 100.0;
 
 /// Formats epoch milliseconds as `HH:MM` in the given time zone.
 pub fn format_time<Tz: TimeZone>(millis: i64, tz: &Tz) -> String
@@ -148,13 +160,14 @@ pub fn view<'a>(
     send_error: Option<&'a str>,
     images: &'a ImageHandles,
     theme: &'a Theme,
+    measured: Measured<'a>,
 ) -> Element<'a, Message> {
     let body = row![
         teams(vm),
         rule::vertical(1),
         sidebar(vm),
         rule::vertical(1),
-        centre(vm, draft, sending, images, theme)
+        centre(vm, draft, sending, images, theme, measured)
     ]
     .height(Fill);
 
@@ -262,6 +275,7 @@ fn centre<'a>(
     sending: bool,
     images: &'a ImageHandles,
     theme: &'a Theme,
+    measured: Measured<'a>,
 ) -> Element<'a, Message> {
     let label = vm
         .open_channel
@@ -280,10 +294,39 @@ fn centre<'a>(
     }))
     .padding(10);
 
-    let posts = column(vm.posts.iter().map(|p| post_row(p, vm, images, theme)))
-        .spacing(8)
-        .padding(10)
-        .width(Fill);
+    let ids: Vec<&str> = vm.posts.iter().map(|p| p.id.as_str()).collect();
+    let rows = plan_ranges(&ids, measured.visible, measured.heights)
+        .into_iter()
+        .map(|(slot, range)| match slot {
+            Slot::Post(i) => {
+                let post = &vm.posts[i];
+                sensor(post_row(post, vm, images, theme))
+                    .key(post.id.clone())
+                    .anticipate(ANTICIPATE)
+                    .on_show({
+                        let id = post.id.clone();
+                        move |size| Message::PostShown(id.clone(), size)
+                    })
+                    .on_resize({
+                        let id = post.id.clone();
+                        move |size| Message::PostResized(id.clone(), size)
+                    })
+                    .on_hide(Message::PostHidden(post.id.clone()))
+                    .into()
+            }
+            Slot::Spacer(height) => {
+                let covered: Vec<String> =
+                    ids[range.clone()].iter().map(|id| id.to_string()).collect();
+                let height = height + ROW_SPACING * (covered.len().saturating_sub(1)) as f32;
+                // Keyed apart from post sensors so no state carries over.
+                sensor(Space::new().width(Fill).height(Length::Fixed(height)))
+                    .key((covered[0].clone(), ()))
+                    .anticipate(SPACER_ANTICIPATE)
+                    .on_show(move |_| Message::SpacerShown(covered.clone()))
+                    .into()
+            }
+        });
+    let posts = column(rows).spacing(ROW_SPACING).padding(10).width(Fill);
     let list = scrollable(posts)
         .anchor_bottom()
         .height(Fill)
