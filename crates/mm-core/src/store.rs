@@ -153,10 +153,7 @@ impl Store {
         let id = post.id.clone();
         let create_at = post.create_at;
         let deleted = post.delete_at > 0;
-        let unchanged = self
-            .posts
-            .get(&id)
-            .is_some_and(|old| old.update_at == post.update_at && old.delete_at == post.delete_at);
+        let unchanged = self.posts.get(&id).is_some_and(|old| *old == post);
         if deleted {
             self.rich.remove(&id);
         } else if !(unchanged && self.rich.contains_key(&id)) {
@@ -330,6 +327,25 @@ mod tests {
         let kept = s.rich["p1"].clone();
         s.upsert_post(post("p1", 10, 15));
         assert!(Arc::ptr_eq(&kept, &s.rich["p1"]));
+    }
+
+    #[test]
+    fn same_update_at_new_metadata_is_reparsed() {
+        let mut s = Store::default();
+        s.upsert_post(post("p1", 10, 10));
+        let first = s.rich["p1"].clone();
+        let mut changed = post("p1", 10, 10);
+        changed.metadata.files = vec![mm_api::FileInfo {
+            id: "f1".into(),
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            width: 4,
+            height: 4,
+            ..Default::default()
+        }];
+        s.upsert_post(changed);
+        assert!(!Arc::ptr_eq(&first, &s.rich["p1"]));
+        assert_eq!(s.rich["p1"].files.len(), 1);
     }
 
     #[test]
