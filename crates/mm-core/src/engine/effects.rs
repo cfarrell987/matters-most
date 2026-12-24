@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mm_api::{ApiError, ChannelType, Client};
+use mm_api::{ApiError, ChannelType, Client, SidebarCategory};
 use tokio::time::Instant;
 
 use super::{Engine, describe};
@@ -80,6 +80,12 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
             self.note(key.clone(), now);
         }
         due
+    }
+
+    /// A call made for `key` failed: queue it again for the end of its
+    /// window.
+    pub(super) fn retry(&mut self, key: K) {
+        self.pending.insert(key);
     }
 
     pub(super) fn clear(&mut self) {
@@ -247,7 +253,11 @@ impl Engine {
         {
             return Ok(false);
         }
-        client.view_channel(&id, None).await.map(|()| true)
+        let result = client.view_channel(&id, None).await;
+        if result.is_err() {
+            self.view_throttle.retry(id);
+        }
+        result.map(|()| true)
     }
 
     pub(super) async fn refresh_team_unreads(&mut self, client: &Client) -> Result<bool, ApiError> {
@@ -327,11 +337,18 @@ impl Engine {
                 self.presence_at = Some(now + self.config.presence_interval);
                 self.poll_presence(&client).await?;
             }
+            // Flush every due mark-as-read; a failed one is queued again.
+            let mut failure = Ok(());
             for id in self.view_throttle.take_due(now) {
-                if self.store.channels.contains_key(&id) {
-                    client.view_channel(&id, None).await?;
+                if !self.store.channels.contains_key(&id) {
+                    continue;
+                }
+                if let Err(error) = client.view_channel(&id, None).await {
+                    self.view_throttle.retry(id);
+                    failure = Err(error);
                 }
             }
+            failure?;
             if !self.unreads_throttle.take_due(now).is_empty() {
                 self.fetch_team_unreads(&client).await?;
             }
@@ -364,7 +381,7 @@ impl Engine {
     }
 
     /// Flips a category's collapsed flag; returns the updated category.
-    fn flip_collapsed(&mut self, id: &str) -> Option<mm_api::SidebarCategory> {
+    fn flip_collapsed(&mut self, id: &str) -> Option<SidebarCategory> {
         let category = self
             .store
             .categories
@@ -384,13 +401,38 @@ impl Engine {
             return;
         };
         self.emit();
-        match client.update_sidebar_category(&category).await {
-            Ok(_) => self.error = None,
+        match self.save_collapsed(&client, &category).await {
+            Ok(()) => self.error = None,
             Err(error) => {
                 self.flip_collapsed(&id);
                 self.rest_failed(error);
             }
         }
+    }
+
+    /// Saves `local`'s collapsed flag onto a fresh copy of its team's
+    /// categories, so changes made elsewhere aren't overwritten; then keeps
+    /// that copy.
+    async fn save_collapsed(
+        &mut self,
+        client: &Client,
+        local: &SidebarCategory,
+    ) -> Result<(), ApiError> {
+        let me = self
+            .store
+            .me
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        let mut fresh = client.sidebar_categories(&me, &local.team_id).await?;
+        if let Some(category) = fresh.categories.iter_mut().find(|c| c.id == local.id) {
+            category.collapsed = local.collapsed;
+            client.update_sidebar_category(category).await?;
+        }
+        // Gone meanwhile: nothing to save, but show the server's categories.
+        self.store.categories.insert(local.team_id.clone(), fresh);
+        self.emit();
+        Ok(())
     }
 }
 
@@ -415,6 +457,21 @@ mod tests {
         // The flushed call starts a new window.
         assert!(!t.admit("a", t0 + window + Duration::from_secs(1)));
         assert!(t.admit("a", t0 + window * 2));
+    }
+
+    #[test]
+    fn throttle_retry_queues_a_failed_call_for_the_next_window() {
+        let window = Duration::from_secs(2);
+        let mut t = Throttle::new(window);
+        let t0 = Instant::now();
+        assert!(t.admit("a", t0));
+        assert!(!t.admit("a", t0));
+        assert_eq!(t.take_due(t0 + window), ["a"]);
+        // The flushed call failed.
+        t.retry("a");
+        assert_eq!(t.next_due(), Some(t0 + window * 2));
+        assert!(t.take_due(t0 + window).is_empty());
+        assert_eq!(t.take_due(t0 + window * 2), ["a"]);
     }
 
     #[test]

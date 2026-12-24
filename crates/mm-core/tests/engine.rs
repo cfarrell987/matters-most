@@ -1693,3 +1693,116 @@ async fn failed_page_fetch_still_marks_channel_viewed() {
     until_view(&mut rx, |v| v.error.is_some()).await;
     wait_requests(&h.server, 1, view_of("c_aaa")).await;
 }
+
+#[tokio::test]
+async fn failed_throttled_mark_viewed_is_retried() {
+    let live = Post {
+        channel_id: "c_off".into(),
+        ..post("p2", "u_bob", 200, "new")
+    };
+    let h = Harness::new(vec![WsScript::frames(vec![hello(), posted(&live)], false)]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    // Opening Off-Topic succeeds, the throttled flush fails, its retry works.
+    for (priority, status) in [(1, 200), (2, 500)] {
+        Mock::given(method("POST"))
+            .and(path(VIEW_PATH))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"status": "OK"})))
+            .with_priority(priority)
+            .up_to_n_times(1)
+            .mount(&h.server)
+            .await;
+    }
+    let mut config = h.config();
+    config.mark_viewed_interval = Duration::from_millis(150);
+    let (tx, mut rx) = h.start_with(config);
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| post_ids(v) == ["p1", "p2"]).await;
+    wait_requests(&h.server, 3, view_of("c_off")).await;
+}
+
+#[tokio::test]
+async fn background_channel_switch_while_unfocused_is_not_marked_read() {
+    let (remove_gate, wait_remove) = gate();
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        Step::Text(hello()),
+        wait_remove,
+        Step::Text(frame(
+            "user_removed",
+            json!({"channel_id": "c_off", "remover_id": "u_admin"}),
+            json!({"user_id": "u_me"}),
+        )),
+    ])])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let mut chans = workspace_channels();
+    chans[0].total_msg_count = 2; // Town Square has unread messages.
+    mount_team_state(
+        &h.server,
+        chans,
+        vec![member("c_town"), member("c_aaa"), member("c_off")],
+    )
+    .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| loaded(v) && v.error.is_none()).await;
+    tx.send(Intent::WindowFocused(false)).unwrap();
+    remove_gate.send(()).unwrap();
+    let v = until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+    assert!(find_item(&v, "c_town").unwrap().unread);
+    // A failing send: its reply shows the switch has finished.
+    tx.send(Intent::Send {
+        channel_id: "c_off".into(),
+        text: "sync".into(),
+    })
+    .unwrap();
+    until(&mut rx, |o| matches!(o, Output::SendFailed { .. })).await;
+    let views = h.server.received_requests().await.unwrap();
+    assert!(!views.iter().any(view_of("c_town")));
+
+    // Focus comes back: now it is read.
+    tx.send(Intent::WindowFocused(true)).unwrap();
+    until_view(&mut rx, |v| {
+        find_item(v, "c_town").is_some_and(|c| !c.unread)
+    })
+    .await;
+    wait_requests(&h.server, 1, view_of("c_town")).await;
+}
+
+#[tokio::test]
+async fn toggle_category_saves_onto_a_fresh_copy() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    // The initial load and the first `Hello` have read the categories.
+    wait_requests(&h.server, 2, |r| r.url.path() == CATEGORIES_PATH).await;
+    // Meanwhile another client moved Aaa secret to the top.
+    let mut fresh = workspace_categories(&[]);
+    fresh.categories[0].channel_ids = vec!["c_aaa".into(), "c_off".into(), "c_town".into()];
+    Mock::given(method("GET"))
+        .and(path(CATEGORIES_PATH))
+        .respond_with(ok_json(&fresh))
+        .mount(&h.server)
+        .await;
+    let mut saved = fresh.categories[0].clone();
+    saved.collapsed = true;
+    Mock::given(method("PUT"))
+        .and(path(format!("{CATEGORIES_PATH}/cat_chans")))
+        .and(body_json(&saved))
+        .respond_with(ok_json(&saved))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    tx.send(Intent::ToggleCategory("cat_chans".into())).unwrap();
+    until_view(&mut rx, |v| section(v, "cat_chans").unwrap().collapsed).await;
+    wait_requests(&h.server, 1, |r| r.method.as_str() == "PUT").await;
+    tx.send(Intent::ToggleCategory("cat_chans".into())).unwrap();
+    // The second PUT (collapsed: false) has no mock: it fails and reverts.
+    let v = until_view(&mut rx, |v| v.error.is_some()).await;
+    assert!(section(&v, "cat_chans").unwrap().collapsed);
+}
