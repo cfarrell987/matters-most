@@ -1,0 +1,364 @@
+//! Application state and the `update` / `view` entry points iced calls.
+
+use std::fmt;
+use std::sync::Arc;
+
+use iced::{Element, Task};
+use mm_core::{ConnState, Intent, Output, SessionState, ViewModel};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::login::{self, LoginForm};
+use crate::main_view;
+
+pub struct App {
+    intents: Option<UnboundedSender<Intent>>,
+    view: Arc<ViewModel>,
+    login: LoginForm,
+    draft: String,
+    sending: bool,
+    /// Set after `LoadOlder` is sent; cleared by the next `View`.
+    load_older_pending: bool,
+    /// Error from the last failed send, shown in the footer.
+    send_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub enum Message {
+    EngineReady(UnboundedSender<Intent>),
+    Engine(Output),
+    LoginServer(String),
+    LoginUser(String),
+    LoginPassword(String),
+    LoginMfa(String),
+    LoginSubmit,
+    TeamClicked(String),
+    ChannelClicked(String),
+    DraftChanged(String),
+    DraftSubmit,
+    ScrolledToTop,
+    LogoutClicked,
+    /// A scroll that needs no action (`on_scroll` must always yield a message).
+    Noop,
+}
+
+/// Hand-written so the password never shows up in `Debug` output.
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Message::EngineReady(_) => f.write_str("EngineReady"),
+            Message::Engine(o) => f.debug_tuple("Engine").field(o).finish(),
+            Message::LoginServer(s) => f.debug_tuple("LoginServer").field(s).finish(),
+            Message::LoginUser(s) => f.debug_tuple("LoginUser").field(s).finish(),
+            Message::LoginPassword(_) => f.write_str("LoginPassword(<redacted>)"),
+            Message::LoginMfa(_) => f.write_str("LoginMfa(<redacted>)"),
+            Message::LoginSubmit => f.write_str("LoginSubmit"),
+            Message::TeamClicked(s) => f.debug_tuple("TeamClicked").field(s).finish(),
+            Message::ChannelClicked(s) => f.debug_tuple("ChannelClicked").field(s).finish(),
+            Message::DraftChanged(s) => f.debug_tuple("DraftChanged").field(s).finish(),
+            Message::DraftSubmit => f.write_str("DraftSubmit"),
+            Message::ScrolledToTop => f.write_str("ScrolledToTop"),
+            Message::LogoutClicked => f.write_str("LogoutClicked"),
+            Message::Noop => f.write_str("Noop"),
+        }
+    }
+}
+
+fn starting_view() -> ViewModel {
+    ViewModel {
+        session: SessionState::Starting,
+        connection: ConnState::Offline,
+        teams: Vec::new(),
+        current_team: None,
+        channels: Vec::new(),
+        open_channel: None,
+        posts: Vec::new(),
+        error: None,
+    }
+}
+
+impl App {
+    pub fn new() -> App {
+        App {
+            intents: None,
+            view: Arc::new(starting_view()),
+            login: LoginForm::default(),
+            draft: String::new(),
+            sending: false,
+            load_older_pending: false,
+            send_error: None,
+        }
+    }
+
+    pub fn update(&mut self, m: Message) -> Task<Message> {
+        match m {
+            Message::EngineReady(intents) => self.intents = Some(intents),
+            Message::Engine(Output::View(view)) => {
+                self.view = view;
+                self.load_older_pending = false;
+            }
+            Message::Engine(Output::SendOk) => {
+                self.sending = false;
+                self.send_error = None;
+                self.draft.clear();
+            }
+            Message::Engine(Output::SendFailed { text, error }) => {
+                self.sending = false;
+                self.send_error = Some(error);
+                if self.draft.is_empty() {
+                    self.draft = text;
+                }
+            }
+            Message::LoginServer(s) => self.login.server = s,
+            Message::LoginUser(s) => self.login.login_id = s,
+            Message::LoginPassword(s) => self.login.password = s,
+            Message::LoginMfa(s) => self.login.mfa = s,
+            Message::LoginSubmit => self.submit_login(),
+            Message::TeamClicked(id) => self.send(Intent::SelectTeam(id)),
+            Message::ChannelClicked(id) => self.send(Intent::OpenChannel(id)),
+            Message::DraftChanged(s) => self.draft = s,
+            Message::DraftSubmit => self.submit_draft(),
+            Message::ScrolledToTop => {
+                if !self.load_older_pending {
+                    self.load_older_pending = true;
+                    self.send(Intent::LoadOlder);
+                }
+            }
+            Message::LogoutClicked => self.send(Intent::Logout),
+            Message::Noop => {}
+        }
+        Task::none()
+    }
+
+    fn send(&self, intent: Intent) {
+        if let Some(intents) = &self.intents {
+            // A send error means the engine has stopped; nothing to do here.
+            let _ = intents.send(intent);
+        }
+    }
+
+    fn submit_login(&mut self) {
+        let session = &self.view.session;
+        let accepts = matches!(
+            session,
+            SessionState::LoggedOut { .. } | SessionState::MfaNeeded
+        );
+        if !accepts || self.intents.is_none() {
+            return;
+        }
+        let mfa = match session {
+            SessionState::MfaNeeded if !self.login.mfa.trim().is_empty() => {
+                Some(self.login.mfa.trim().to_string())
+            }
+            _ => None,
+        };
+        let intent = Intent::Login {
+            server: self.login.server.trim().to_string(),
+            login_id: self.login.login_id.trim().to_string(),
+            password: std::mem::take(&mut self.login.password),
+            mfa,
+        };
+        self.login.mfa.clear();
+        self.send(intent);
+    }
+
+    fn submit_draft(&mut self) {
+        if self.sending || self.intents.is_none() || self.draft.trim().is_empty() {
+            return;
+        }
+        let Some(channel_id) = self.view.open_channel.clone() else {
+            return;
+        };
+        self.sending = true;
+        self.send_error = None;
+        self.send(Intent::Send {
+            channel_id,
+            text: self.draft.clone(),
+        });
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        match &self.view.session {
+            SessionState::Starting => main_view::connecting(self.view.error.as_deref()),
+            SessionState::LoggedOut { .. } | SessionState::MfaNeeded | SessionState::LoggingIn => {
+                login::view(&self.login, &self.view.session)
+            }
+            SessionState::LoggedIn { .. } => main_view::view(
+                &self.view,
+                &self.draft,
+                self.sending,
+                self.send_error.as_deref(),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+
+    fn logged_in_view() -> ViewModel {
+        ViewModel {
+            session: SessionState::LoggedIn {
+                username: "alice".into(),
+            },
+            connection: ConnState::Connected,
+            open_channel: Some("c1".into()),
+            ..starting_view()
+        }
+    }
+
+    fn app_with(view: ViewModel) -> (App, UnboundedReceiver<Intent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::new();
+        let _ = app.update(Message::EngineReady(tx));
+        let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+        (app, rx)
+    }
+
+    #[test]
+    fn draft_kept_until_send_ok() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("hello".into()));
+        let _ = app.update(Message::DraftSubmit);
+
+        match rx.try_recv() {
+            Ok(Intent::Send { channel_id, text }) => {
+                assert_eq!(channel_id, "c1");
+                assert_eq!(text, "hello");
+            }
+            other => panic!("expected Send, got {other:?}"),
+        }
+        assert!(app.sending);
+        assert_eq!(app.draft, "hello");
+
+        let _ = app.update(Message::Engine(Output::SendOk));
+        assert!(!app.sending);
+        assert_eq!(app.draft, "");
+    }
+
+    #[test]
+    fn send_failed_restores_text_into_empty_draft() {
+        let (mut app, _rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("hello".into()));
+        let _ = app.update(Message::DraftSubmit);
+        let _ = app.update(Message::DraftChanged(String::new()));
+
+        let _ = app.update(Message::Engine(Output::SendFailed {
+            text: "hello".into(),
+            error: "boom".into(),
+        }));
+        assert!(!app.sending);
+        assert_eq!(app.draft, "hello");
+        assert_eq!(app.send_error.as_deref(), Some("boom"));
+
+        // A non-empty draft is left alone.
+        let _ = app.update(Message::DraftChanged("newer".into()));
+        let _ = app.update(Message::Engine(Output::SendFailed {
+            text: "hello".into(),
+            error: "boom".into(),
+        }));
+        assert_eq!(app.draft, "newer");
+    }
+
+    #[test]
+    fn blank_draft_does_not_send() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("   \n ".into()));
+        let _ = app.update(Message::DraftSubmit);
+        assert!(rx.try_recv().is_err());
+        assert!(!app.sending);
+    }
+
+    #[test]
+    fn login_submit_sends_intent_and_clears_password() {
+        let view = ViewModel {
+            session: SessionState::LoggedOut { notice: None },
+            ..starting_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(Message::LoginServer("https://mm.example.com".into()));
+        let _ = app.update(Message::LoginUser("alice".into()));
+        let _ = app.update(Message::LoginPassword("hunter2".into()));
+        let _ = app.update(Message::LoginSubmit);
+
+        match rx.try_recv() {
+            Ok(Intent::Login {
+                server,
+                login_id,
+                password,
+                mfa,
+            }) => {
+                assert_eq!(server, "https://mm.example.com");
+                assert_eq!(login_id, "alice");
+                assert_eq!(password, "hunter2");
+                assert_eq!(mfa, None);
+            }
+            other => panic!("expected Login, got {:?}", other.map(|_| "other intent")),
+        }
+        assert_eq!(app.login.password, "");
+        assert_eq!(app.login.server, "https://mm.example.com");
+        assert_eq!(app.login.login_id, "alice");
+    }
+
+    #[test]
+    fn login_submit_includes_mfa_when_needed() {
+        let view = ViewModel {
+            session: SessionState::MfaNeeded,
+            ..starting_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(Message::LoginServer("https://mm.example.com".into()));
+        let _ = app.update(Message::LoginUser("alice".into()));
+        let _ = app.update(Message::LoginPassword("hunter2".into()));
+        let _ = app.update(Message::LoginMfa("123456".into()));
+        let _ = app.update(Message::LoginSubmit);
+
+        match rx.try_recv() {
+            Ok(Intent::Login { mfa, .. }) => assert_eq!(mfa.as_deref(), Some("123456")),
+            _ => panic!("expected Login"),
+        }
+    }
+
+    #[test]
+    fn login_submit_ignored_while_logging_in() {
+        let view = ViewModel {
+            session: SessionState::LoggingIn,
+            ..starting_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(Message::LoginPassword("hunter2".into()));
+        let _ = app.update(Message::LoginSubmit);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn scrolled_to_top_sends_load_older_once() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::ScrolledToTop);
+        let _ = app.update(Message::ScrolledToTop);
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadOlder)));
+        assert!(rx.try_recv().is_err());
+
+        let _ = app.update(Message::Engine(Output::View(Arc::new(logged_in_view()))));
+        let _ = app.update(Message::ScrolledToTop);
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadOlder)));
+    }
+
+    #[test]
+    fn clicks_and_logout_send_intents() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::TeamClicked("t1".into()));
+        let _ = app.update(Message::ChannelClicked("c2".into()));
+        let _ = app.update(Message::LogoutClicked);
+        assert!(matches!(rx.try_recv(), Ok(Intent::SelectTeam(t)) if t == "t1"));
+        assert!(matches!(rx.try_recv(), Ok(Intent::OpenChannel(c)) if c == "c2"));
+        assert!(matches!(rx.try_recv(), Ok(Intent::Logout)));
+    }
+
+    #[test]
+    fn message_debug_redacts_password() {
+        let s = format!("{:?}", Message::LoginPassword("hunter2".into()));
+        assert!(!s.contains("hunter2"));
+    }
+}

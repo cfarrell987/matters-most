@@ -7,3 +7,6 @@ publish.workspace = true
 [dependencies]
 mm-api.workspace = true
 mm-core.workspace = true
+iced.workspace = true
+tokio.workspace = true
+chrono.workspace = true
