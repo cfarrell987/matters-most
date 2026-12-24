@@ -11,7 +11,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::ApiError;
-use crate::models::{Channel, Post, Preference, SidebarCategory};
+use crate::models::{Channel, Post, Preference, SidebarCategory, UserThread};
 
 /// Installs the process-wide rustls CryptoProvider (aws-lc-rs, the one reqwest
 /// uses) exactly once. Both aws-lc-rs and ring are compiled in, so rustls
@@ -63,6 +63,24 @@ pub enum WsEvent {
         status: String,
     },
     PreferencesChanged(Vec<Preference>),
+    ThreadUpdated {
+        team_id: String,
+        thread: UserThread,
+    },
+    ThreadFollowChanged {
+        team_id: String,
+        thread_id: String,
+        following: bool,
+        reply_count: i64,
+    },
+    /// `thread_id` is `None` when every thread was marked read.
+    ThreadReadChanged {
+        team_id: String,
+        thread_id: Option<String>,
+        timestamp: i64,
+        unread_replies: i64,
+        unread_mentions: i64,
+    },
     Other(String),
 }
 
@@ -90,6 +108,27 @@ fn decode_inner<T: serde::de::DeserializeOwned>(
 
 fn decode_post(data: &serde_json::Value) -> Result<Post, ApiError> {
     decode_inner(data, "post")
+}
+
+/// Like `decode_inner`, but also accepts the value as a plain JSON object.
+fn decode_inner_or_object<T: serde::de::DeserializeOwned>(
+    data: &serde_json::Value,
+    field: &str,
+) -> Result<T, ApiError> {
+    match data.get(field) {
+        Some(serde_json::Value::String(_)) => decode_inner(data, field),
+        Some(value) => {
+            serde_json::from_value(value.clone()).map_err(|e| ApiError::Decode(e.to_string()))
+        }
+        None => Err(ApiError::Decode(format!("event data has no {field}"))),
+    }
+}
+
+fn int_in(value: &serde_json::Value, name: &str) -> i64 {
+    value
+        .get(name)
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_default()
 }
 
 fn string_in(value: &serde_json::Value, name: &str) -> String {
@@ -192,6 +231,26 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
             status: str_field("status"),
         },
         "preferences_changed" => WsEvent::PreferencesChanged(decode_inner(data, "preferences")?),
+        "thread_updated" => WsEvent::ThreadUpdated {
+            team_id: either_of(broadcast, data, "team_id"),
+            thread: decode_inner_or_object(data, "thread")?,
+        },
+        "thread_follow_changed" => WsEvent::ThreadFollowChanged {
+            team_id: either_of(broadcast, data, "team_id"),
+            thread_id: str_field("thread_id"),
+            following: data
+                .get("state")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default(),
+            reply_count: int_in(data, "reply_count"),
+        },
+        "thread_read_changed" => WsEvent::ThreadReadChanged {
+            team_id: either_of(broadcast, data, "team_id"),
+            thread_id: Some(str_field("thread_id")).filter(|id| !id.is_empty()),
+            timestamp: int_in(data, "timestamp"),
+            unread_replies: int_in(data, "unread_replies"),
+            unread_mentions: int_in(data, "unread_mentions"),
+        },
         _ => WsEvent::Other(event),
     }))
 }

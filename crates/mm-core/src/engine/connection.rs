@@ -204,7 +204,9 @@ impl Engine {
             let mut channels: Vec<String> = channels.into_iter().collect();
             channels.sort();
             for channel_id in channels {
-                let list = client.channel_posts_since(&channel_id, since).await?;
+                let list = client
+                    .channel_posts_since(&channel_id, since, false)
+                    .await?;
                 self.store.merge_post_list(&channel_id, list);
             }
         }

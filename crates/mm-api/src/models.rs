@@ -3,7 +3,16 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Treats a JSON `null` like a missing field: the type's default.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -71,6 +80,13 @@ pub struct Post {
     pub props: serde_json::Value,
     pub file_ids: Vec<String>,
     pub metadata: PostMetadata,
+    /// Thread fields, filled by the server for root posts of threads.
+    pub reply_count: i64,
+    pub last_reply_at: i64,
+    /// `None` when the server does not say (it omits it outside threads).
+    pub is_following: Option<bool>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub participants: Vec<User>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -126,6 +142,34 @@ pub struct PostList {
     pub posts: HashMap<String, Post>,
     pub next_post_id: String,
     pub prev_post_id: String,
+    pub has_next: bool,
+}
+
+/// One entry of the Threads inbox.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UserThread {
+    pub id: String,
+    pub reply_count: i64,
+    pub last_reply_at: i64,
+    pub last_viewed_at: i64,
+    pub unread_replies: i64,
+    pub unread_mentions: i64,
+    pub delete_at: i64,
+    pub is_urgent: bool,
+    #[serde(deserialize_with = "null_as_default")]
+    pub participants: Vec<User>,
+    pub post: Post,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UserThreadList {
+    pub total: i64,
+    pub total_unread_threads: i64,
+    pub total_unread_mentions: i64,
+    #[serde(deserialize_with = "null_as_default")]
+    pub threads: Vec<UserThread>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]

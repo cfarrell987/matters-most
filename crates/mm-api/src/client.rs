@@ -8,7 +8,8 @@ use url::Url;
 use crate::error::{ApiError, MFA_REQUIRED_ERROR_ID};
 use crate::models::{
     ApiErrorBody, Channel, ChannelMember, ClientConfig, Post, PostList, Preference,
-    SidebarCategories, SidebarCategory, Team, TeamUnread, User, UserStatus,
+    SidebarCategories, SidebarCategory, Team, TeamUnread, User, UserStatus, UserThread,
+    UserThreadList,
 };
 
 /// Trims, defaults to https, keeps any subpath, and ensures a trailing slash.
@@ -33,6 +34,13 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
         url.set_path(&path);
     }
     Ok(url)
+}
+
+fn push_collapsed(query: &mut Vec<(&'static str, String)>, collapsed: bool) {
+    if collapsed {
+        query.push(("collapsedThreads", "true".to_string()));
+        query.push(("collapsedThreadsExtended", "true".to_string()));
+    }
 }
 
 pub(crate) const USER_AGENT: &str = concat!("matters-most/", env!("CARGO_PKG_VERSION"));
@@ -175,6 +183,11 @@ impl Client {
         Self::decode(self.send(request).await?).await
     }
 
+    pub(crate) async fn delete<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        let request = self.http.delete(self.endpoint(path)?);
+        Self::decode(self.send(request).await?).await
+    }
+
     /// `GET system/ping`; needs no session.
     pub async fn ping(&self) -> Result<(), ApiError> {
         let _: serde_json::Value = self.get("system/ping").await?;
@@ -201,32 +214,117 @@ impl Client {
         self.post("users/ids", ids).await
     }
 
+    /// `collapsed` asks for Collapsed Reply Threads shape: roots only, with
+    /// reply counts and participants.
     pub async fn channel_posts(
         &self,
         channel_id: &str,
         page: u32,
         per_page: u32,
+        collapsed: bool,
     ) -> Result<PostList, ApiError> {
-        self.get_with_query(
-            &format!("channels/{channel_id}/posts"),
-            &[
-                ("page", page.to_string()),
-                ("per_page", per_page.to_string()),
-            ],
-        )
-        .await
+        let mut query = vec![
+            ("page", page.to_string()),
+            ("per_page", per_page.to_string()),
+        ];
+        push_collapsed(&mut query, collapsed);
+        self.get_with_query(&format!("channels/{channel_id}/posts"), &query)
+            .await
     }
 
     pub async fn channel_posts_since(
         &self,
         channel_id: &str,
         since_ms: i64,
+        collapsed: bool,
     ) -> Result<PostList, ApiError> {
-        self.get_with_query(
-            &format!("channels/{channel_id}/posts"),
-            &[("since", since_ms.to_string())],
+        let mut query = vec![("since", since_ms.to_string())];
+        push_collapsed(&mut query, collapsed);
+        self.get_with_query(&format!("channels/{channel_id}/posts"), &query)
+            .await
+    }
+
+    /// The whole thread, root and replies, oldest first.
+    pub async fn post_thread(&self, root_id: &str) -> Result<PostList, ApiError> {
+        self.get(&format!("posts/{root_id}/thread")).await
+    }
+
+    /// The Threads inbox page: `before` is the last thread id of the previous
+    /// page. `totals_only` returns just the counts.
+    pub async fn user_threads(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        before: Option<&str>,
+        per_page: u32,
+        totals_only: bool,
+    ) -> Result<UserThreadList, ApiError> {
+        let mut query = vec![
+            ("extended", "true".to_string()),
+            ("per_page", per_page.to_string()),
+        ];
+        if let Some(before) = before {
+            query.push(("before", before.to_string()));
+        }
+        if totals_only {
+            query.push(("totalsOnly", "true".to_string()));
+        }
+        self.get_with_query(&format!("users/{user_id}/teams/{team_id}/threads"), &query)
+            .await
+    }
+
+    pub async fn user_thread(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        thread_id: &str,
+    ) -> Result<UserThread, ApiError> {
+        self.get(&format!(
+            "users/{user_id}/teams/{team_id}/threads/{thread_id}"
+        ))
+        .await
+    }
+
+    /// Follows (`PUT`) or unfollows (`DELETE`) a thread.
+    pub async fn set_thread_following(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        thread_id: &str,
+        follow: bool,
+    ) -> Result<(), ApiError> {
+        let path = format!("users/{user_id}/teams/{team_id}/threads/{thread_id}/following");
+        let _: serde_json::Value = if follow {
+            self.put(&path, &serde_json::json!({})).await?
+        } else {
+            self.delete(&path).await?
+        };
+        Ok(())
+    }
+
+    pub async fn mark_thread_read(
+        &self,
+        user_id: &str,
+        team_id: &str,
+        thread_id: &str,
+        at_ms: i64,
+    ) -> Result<UserThread, ApiError> {
+        self.put(
+            &format!("users/{user_id}/teams/{team_id}/threads/{thread_id}/read/{at_ms}"),
+            &serde_json::json!({}),
         )
         .await
+    }
+
+    pub async fn save_preferences(
+        &self,
+        user_id: &str,
+        preferences: &[Preference],
+    ) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .put(&format!("users/{user_id}/preferences"), preferences)
+            .await?;
+        Ok(())
     }
 
     pub async fn create_post(

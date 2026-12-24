@@ -156,3 +156,24 @@ fn post_list_fixture_still_decodes() {
     assert_eq!(l.posts["p1"].metadata, PostMetadata::default());
     assert!(l.posts["p2"].file_ids.is_empty());
 }
+
+#[test]
+fn post_participants_null_is_empty() {
+    let p: Post =
+        serde_json::from_str(r#"{"id":"p1","participants":null,"reply_count":2}"#).unwrap();
+    assert!(p.participants.is_empty());
+    assert_eq!(p.reply_count, 2);
+    let p: Post =
+        serde_json::from_str(r#"{"id":"p1","participants":[{"id":"u1","username":"a"}]}"#).unwrap();
+    assert_eq!(p.participants[0].id, "u1");
+}
+
+#[test]
+fn post_thread_fields_default_when_absent() {
+    let p: Post = serde_json::from_str(r#"{"id":"p1"}"#).unwrap();
+    assert_eq!((p.reply_count, p.last_reply_at), (0, 0));
+    assert_eq!(p.is_following, None);
+    assert!(p.participants.is_empty());
+    let l: PostList = serde_json::from_str(r#"{"order":[],"posts":{}}"#).unwrap();
+    assert!(!l.has_next);
+}

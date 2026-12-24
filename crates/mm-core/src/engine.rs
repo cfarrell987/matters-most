@@ -459,7 +459,7 @@ impl Engine {
     async fn fetch_page(&mut self, client: &Client, channel_id: &str) -> Result<(), ApiError> {
         let page = self.paging.get(channel_id).map_or(0, |p| p.next_page);
         let list = client
-            .channel_posts(channel_id, page, self.config.page_size)
+            .channel_posts(channel_id, page, self.config.page_size, false)
             .await?;
         let paging = self.paging.entry(channel_id.to_string()).or_default();
         if list.order.is_empty() {

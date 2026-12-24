@@ -174,7 +174,11 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
-        WsEvent::Other(_) => Vec::new(),
+        // Handled in a later task; ignored until then.
+        WsEvent::ThreadUpdated { .. }
+        | WsEvent::ThreadFollowChanged { .. }
+        | WsEvent::ThreadReadChanged { .. }
+        | WsEvent::Other(_) => Vec::new(),
     }
 }
 
