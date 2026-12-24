@@ -6,6 +6,7 @@ use iced::font::{Style as FontStyle, Weight};
 use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
 use iced::{Center, Color, Element, Fill, Font, Length, Theme};
 use mm_api::ChannelType;
+use mm_core::markdown::Block;
 use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
 
 use crate::app::Message;
@@ -304,19 +305,35 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     .into()
 }
 
+/// Placeholder until rich rendering: paragraph texts joined by spaces.
+fn plain_body(post: &PostItem) -> String {
+    post.body
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Paragraph(inlines) => {
+                Some(inlines.iter().map(|i| i.text.as_str()).collect::<String>())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn post_row(post: &PostItem) -> Element<'_, Message> {
     let author = text(&post.author).font(Font {
         weight: Weight::Bold,
         ..Font::DEFAULT
     });
     let time = text(format_time(post.create_at, &Local)).style(text::secondary);
+    let body = plain_body(post);
     let message = if post.is_system {
-        text(&post.message).style(text::secondary).font(Font {
+        text(body).style(text::secondary).font(Font {
             style: FontStyle::Italic,
             ..Font::DEFAULT
         })
     } else {
-        text(&post.message)
+        text(body)
     };
     column![row![author, time].spacing(8).align_y(Center), message]
         .spacing(2)

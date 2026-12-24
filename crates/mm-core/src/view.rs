@@ -1,7 +1,10 @@
 //! The immutable snapshot the UI renders.
 
+use std::sync::Arc;
+
 use mm_api::ChannelType;
 
+use crate::rich::RichPost;
 use crate::sidebar::{
     Presence, SidebarSection, build_sidebar, current_team_badge, other_team_badge,
 };
@@ -43,12 +46,18 @@ pub struct ChannelItem {
     pub presence: Option<Presence>,
 }
 
+/// Posts closer than this by the same author share a header.
+const CONTINUATION_MS: i64 = 300_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostItem {
     pub id: String,
     pub author: String,
     pub create_at: i64,
-    pub message: String,
+    pub body: Arc<RichPost>,
+    /// Same author as the previous post, both non-system, under 5 minutes
+    /// apart: the row may drop its header.
+    pub continuation: bool,
     pub is_system: bool,
 }
 
@@ -98,26 +107,37 @@ pub fn build_view(
         })
         .collect();
 
-    let posts = store
+    let mut posts: Vec<PostItem> = Vec::new();
+    let mut prev: Option<(&str, i64, bool)> = None;
+    let ids = store
         .open_channel
         .as_ref()
-        .and_then(|c| store.channel_posts.get(c))
-        .map(|ids| {
-            ids.iter()
-                .filter_map(|id| store.posts.get(id))
-                .map(|p| PostItem {
-                    id: p.id.clone(),
-                    author: store
-                        .users
-                        .get(&p.user_id)
-                        .map_or_else(|| "…".to_string(), |u| u.username.clone()),
-                    create_at: p.create_at,
-                    message: p.message.clone(),
-                    is_system: p.kind.starts_with("system_"),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .and_then(|c| store.channel_posts.get(c));
+    for p in ids
+        .into_iter()
+        .flatten()
+        .filter_map(|id| store.posts.get(id))
+    {
+        let is_system = p.kind.starts_with("system_");
+        let continuation = prev.is_some_and(|(user, at, prev_system)| {
+            !is_system && !prev_system && user == p.user_id && p.create_at - at < CONTINUATION_MS
+        });
+        prev = Some((p.user_id.as_str(), p.create_at, is_system));
+        let Some(body) = store.rich.get(&p.id) else {
+            continue;
+        };
+        posts.push(PostItem {
+            id: p.id.clone(),
+            author: store
+                .users
+                .get(&p.user_id)
+                .map_or_else(|| "…".to_string(), |u| u.username.clone()),
+            create_at: p.create_at,
+            body: Arc::clone(body),
+            continuation,
+            is_system,
+        });
+    }
 
     ViewModel {
         session: session.clone(),
@@ -197,6 +217,67 @@ mod tests {
         assert!(!view.posts[0].is_system);
         assert_eq!(view.posts[1].author, "…");
         assert!(view.posts[1].is_system);
+    }
+
+    fn view_of(posts: Vec<Post>) -> ViewModel {
+        let mut store = Store {
+            open_channel: Some("c1".into()),
+            ..Default::default()
+        };
+        for p in posts {
+            store.upsert_post(p);
+        }
+        build_view(&store, &SessionState::Starting, &ConnState::Offline, None)
+    }
+
+    fn post_at(id: &str, user: &str, at: i64, kind: &str) -> Post {
+        Post {
+            id: id.into(),
+            user_id: user.into(),
+            channel_id: "c1".into(),
+            create_at: at,
+            update_at: at,
+            message: id.into(),
+            kind: kind.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn continuation_rules() {
+        let view = view_of(vec![
+            post_at("a", "u1", 1_000, ""),
+            post_at("b", "u1", 2_000, ""),
+            post_at("c", "u1", 2_000 + 299_999, ""),
+            post_at("d", "u1", 2_000 + 299_999 + 300_000, ""),
+            post_at("e", "u2", 2_000 + 299_999 + 300_001, ""),
+            post_at("f", "u2", 2_000 + 299_999 + 300_002, "system_join_channel"),
+            post_at("g", "u2", 2_000 + 299_999 + 300_003, ""),
+        ]);
+        let flags: Vec<bool> = view.posts.iter().map(|p| p.continuation).collect();
+        assert_eq!(flags, [false, true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn continuation_false_at_exactly_five_minutes() {
+        let view = view_of(vec![
+            post_at("a", "u1", 0, ""),
+            post_at("b", "u1", 300_000, ""),
+        ]);
+        assert!(!view.posts[1].continuation);
+    }
+
+    #[test]
+    fn build_view_does_not_reparse() {
+        let mut store = Store {
+            open_channel: Some("c1".into()),
+            ..Default::default()
+        };
+        store.upsert_post(post_at("a", "u1", 1, ""));
+        let build = || build_view(&store, &SessionState::Starting, &ConnState::Offline, None);
+        let (one, two) = (build(), build());
+        assert!(Arc::ptr_eq(&one.posts[0].body, &two.posts[0].body));
+        assert!(Arc::ptr_eq(&one.posts[0].body, &store.rich["a"]));
     }
 
     #[test]

@@ -613,7 +613,10 @@ async fn websocket_posted_appears_in_view() {
     tx.send(h.login()).unwrap();
     let v = until_view(&mut rx, |v| post_ids(v) == ["p1", "p2"]).await;
     assert_eq!(v.posts[1].author, "bob");
-    assert_eq!(v.posts[1].message, "live!");
+    let mm_core::markdown::Block::Paragraph(inlines) = &v.posts[1].body.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    assert_eq!(inlines[0].text, "live!");
 }
 
 #[tokio::test]
