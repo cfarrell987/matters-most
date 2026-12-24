@@ -30,5 +30,7 @@ syntect = { version = "5.3", default-features = false, features = ["default-synt
 opener = "0.9"
 bytes = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jpeg-decoder = { version = "0.3", default-features = false }
+png = "0.18"
 mm-api = { path = "crates/mm-api" }
 mm-core = { path = "crates/mm-core" }

@@ -1,6 +1,7 @@
 //! Image fetching for the engine: one spawned task per wanted key, at most
-//! `MAX_FETCHES` downloads and `MAX_DECODES` decodes at once, decoding off
-//! the async threads. Results come back to the engine loop as `Event::Media`.
+//! `MAX_FETCHES` images fetching or fetched but not yet decoded, and
+//! `MAX_DECODES` decodes at once, decoding off the async threads. Results
+//! come back to the engine loop as `Event::Media`.
 
 use std::sync::Arc;
 
@@ -13,10 +14,10 @@ use crate::rich::MediaKey;
 
 /// Decoded RGBA kept in memory.
 const MEDIA_BUDGET: usize = 48 * 1024 * 1024;
-/// Downloads running at once.
+/// Images being fetched, or fetched and not yet decoded, at once.
 const MAX_FETCHES: usize = 4;
-/// Decodes running at once. Each may allocate up to `media::MAX_ALLOC`, so
-/// this is what bounds decode memory.
+/// Decodes running at once. A full decode may allocate up to
+/// `DecodeLimits::DEFAULT.fallback_alloc`, so this bounds decode memory.
 const MAX_DECODES: usize = 1;
 /// Decode box for pictures: 400 x 300 logical px at 2x.
 const PICTURE_BOX: (u32, u32) = (800, 600);
@@ -111,9 +112,7 @@ impl Engine {
     }
 }
 
-/// Fetches `key` under a download permit, then decodes it under a decode
-/// permit. The download permit is released first, so downloads keep flowing
-/// while a decode runs.
+/// Fetches `key`, then decodes it into its display box.
 async fn load(
     client: &Client,
     fetcher: Option<&ExternalFetcher>,
@@ -121,20 +120,35 @@ async fn load(
     fetches: &Semaphore,
     decodes: &Semaphore,
 ) -> Result<Image, String> {
-    let (bytes, (max_w, max_h)) = {
-        let _permit = fetches.acquire().await.map_err(|e| e.to_string())?;
-        fetch(client, fetcher, key).await?
-    };
-    limited(decodes, move || decode(&bytes, max_w, max_h)).await
+    fetch_then_decode(
+        fetches,
+        decodes,
+        fetch(client, fetcher, key),
+        |(bytes, (max_w, max_h))| decode(&bytes, max_w, max_h),
+    )
+    .await
 }
 
-/// Runs `work` on a blocking thread once a permit of `permits` is free.
-async fn limited<T: Send + 'static>(
-    permits: &Semaphore,
-    work: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    let _permit = permits.acquire().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(work)
+/// Runs `fetch` under a permit of `fetches`, then `decode` on its output on
+/// a blocking thread under a permit of `decodes`. The fetch permit is held
+/// until the decode is done, so fetched bytes in memory (waiting or being
+/// decoded) never exceed `MAX_FETCHES` x `MAX_MEDIA_BYTES`.
+async fn fetch_then_decode<F, D, B, T>(
+    fetches: &Semaphore,
+    decodes: &Semaphore,
+    fetch: F,
+    decode: D,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<B, String>>,
+    D: FnOnce(B) -> Result<T, String> + Send + 'static,
+    B: Send + 'static,
+    T: Send + 'static,
+{
+    let _fetch = fetches.acquire().await.map_err(|e| e.to_string())?;
+    let bytes = fetch.await?;
+    let _decode = decodes.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || decode(bytes))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -158,8 +172,9 @@ async fn fetch(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -176,7 +191,8 @@ mod tests {
                     Arc::clone(&peak),
                 );
                 tokio::spawn(async move {
-                    limited(&decodes, move || {
+                    let fetches = Semaphore::new(6);
+                    fetch_then_decode(&fetches, &decodes, async { Ok(()) }, move |()| {
                         let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                         peak.fetch_max(now, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_millis(20));
@@ -192,5 +208,53 @@ mod tests {
         }
         assert_eq!(MAX_DECODES, 1);
         assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn fetch_permit_held_until_decode_starts() {
+        let fetches = Arc::new(Semaphore::new(2));
+        let decodes = Arc::new(Semaphore::new(1));
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let tasks: Vec<_> = (0..3)
+            .map(|_| {
+                let (fetches, decodes, fetched, released) = (
+                    Arc::clone(&fetches),
+                    Arc::clone(&decodes),
+                    Arc::clone(&fetched),
+                    Arc::clone(&released),
+                );
+                tokio::spawn(async move {
+                    let fetch = async {
+                        fetched.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    };
+                    fetch_then_decode(&fetches, &decodes, fetch, move |()| {
+                        released.lock().unwrap().recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+                })
+            })
+            .collect();
+        // One task decodes (blocked) and one waits for the decode permit.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while decodes.available_permits() > 0 || fetched.load(Ordering::SeqCst) < 2 {
+            assert!(Instant::now() < deadline, "decode never started");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Both still hold their fetch permits, so the third cannot fetch.
+        assert_eq!(fetches.available_permits(), 0);
+        assert_eq!(fetched.load(Ordering::SeqCst), 2);
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(fetched.load(Ordering::SeqCst), 3);
+        assert_eq!(fetches.available_permits(), 2);
     }
 }

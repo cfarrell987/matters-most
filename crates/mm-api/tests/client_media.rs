@@ -77,7 +77,7 @@ async fn external_fetch_sends_no_authorization() {
 async fn external_fetch_aborts_past_size_cap() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 21 * 1024 * 1024]))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 65 * 1024 * 1024]))
         .mount(&server)
         .await;
     let fetcher = ExternalFetcher::new().unwrap();
@@ -86,7 +86,22 @@ async fn external_fetch_aborts_past_size_cap() {
         .await
         .unwrap_err();
     assert_eq!(err, ApiError::Decode("too large".into()));
-    assert_eq!(MAX_MEDIA_BYTES, 20 * 1024 * 1024);
+    assert_eq!(MAX_MEDIA_BYTES, 64 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn external_fetch_reads_large_body_under_cap() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 21 * 1024 * 1024]))
+        .mount(&server)
+        .await;
+    let fetcher = ExternalFetcher::new().unwrap();
+    let bytes = fetcher
+        .fetch(&format!("{}/big", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(bytes.len(), 21 * 1024 * 1024);
 }
 
 #[tokio::test]

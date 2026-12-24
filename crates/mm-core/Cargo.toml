@@ -17,6 +17,8 @@ linkify.workspace = true
 emojis.workspace = true
 syntect.workspace = true
 image.workspace = true
+jpeg-decoder.workspace = true
+png.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true

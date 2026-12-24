@@ -9,7 +9,7 @@ use crate::client::{CONNECT_TIMEOUT, Client, REQUEST_TIMEOUT, USER_AGENT};
 use crate::error::ApiError;
 
 /// Largest media body either fetch path will read.
-pub const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 5;
 
