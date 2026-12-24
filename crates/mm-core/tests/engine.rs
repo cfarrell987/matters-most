@@ -1749,15 +1749,18 @@ async fn background_channel_switch_while_unfocused_is_not_marked_read() {
     tx.send(h.login()).unwrap();
     until_view(&mut rx, |v| loaded(v) && v.error.is_none()).await;
     tx.send(Intent::WindowFocused(false)).unwrap();
+    // A failing send: its reply shows the focus change was handled.
+    let sync = || Intent::Send {
+        channel_id: "c_off".into(),
+        text: "sync".into(),
+    };
+    tx.send(sync()).unwrap();
+    until(&mut rx, |o| matches!(o, Output::SendFailed { .. })).await;
     remove_gate.send(()).unwrap();
     let v = until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
     assert!(find_item(&v, "c_town").unwrap().unread);
-    // A failing send: its reply shows the switch has finished.
-    tx.send(Intent::Send {
-        channel_id: "c_off".into(),
-        text: "sync".into(),
-    })
-    .unwrap();
+    // Its reply shows the switch has finished.
+    tx.send(sync()).unwrap();
     until(&mut rx, |o| matches!(o, Output::SendFailed { .. })).await;
     let views = h.server.received_requests().await.unwrap();
     assert!(!views.iter().any(view_of("c_town")));
