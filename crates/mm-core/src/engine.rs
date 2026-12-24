@@ -286,6 +286,7 @@ struct Engine {
     /// The open thread has replies not yet marked read: the window was
     /// unfocused when it opened or when a reply arrived.
     thread_read_due: bool,
+    thread_reads: threads::HeldReads,
     media: media::Media,
 }
 
@@ -336,6 +337,7 @@ impl Engine {
             thread_read_throttle: Throttle::new(config.thread_read_interval),
             totals_throttle: Throttle::new(config.thread_totals_interval),
             thread_read_due: false,
+            thread_reads: Default::default(),
             config,
             out,
             client: None,

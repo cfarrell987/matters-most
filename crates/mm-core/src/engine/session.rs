@@ -35,6 +35,7 @@ impl Engine {
         self.thread_read_throttle.clear();
         self.totals_throttle.clear();
         self.thread_read_due = false;
+        self.thread_reads = Default::default();
         self.media.reset();
     }
 

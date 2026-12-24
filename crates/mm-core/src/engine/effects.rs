@@ -88,6 +88,13 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
         self.pending.insert(key);
     }
 
+    /// A due call for `key` was not made after all: the next one is
+    /// admitted at once.
+    pub(super) fn forget(&mut self, key: &K) {
+        self.pending.remove(key);
+        self.last.remove(key);
+    }
+
     pub(super) fn clear(&mut self) {
         self.last.clear();
         self.pending.clear();

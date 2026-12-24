@@ -920,3 +920,96 @@ async fn open_thread_without_membership_is_not_following() {
     }));
     assert_eq!(open_unknown_follow_state(missing).await, Some(false));
 }
+
+const READ_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Signs in with a 1 s mark-thread-read throttle, opens `r1` focused and
+/// waits for its first read. The socket sends `x2` at the first gate and
+/// `x3` at the second, both replies to `r1` from someone else.
+async fn throttled_pane() -> (
+    Harness,
+    UnboundedSender<Intent>,
+    UnboundedReceiver<Output>,
+    oneshot::Sender<()>,
+    oneshot::Sender<()>,
+) {
+    let (first, wait_first) = gate();
+    let (second, wait_second) = gate();
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        Step::Text(hello()),
+        wait_first,
+        Step::Text(posted(&reply("x2", "r1", "u_bob", 200))),
+        wait_second,
+        Step::Text(posted(&reply("x3", "r1", "u_bob", 300))),
+    ])])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let root = post("r1", "u_alice", 100, "root");
+    mount_thread(&h.server, &root, &[reply("x1", "r1", "u_bob", 150)]).await;
+    let mut config = h.config();
+    config.thread_read_interval = READ_INTERVAL;
+    let (tx, mut rx) = h.start_with(config);
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::OpenThread("r1".into())).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 1)).await;
+    wait_requests(&h.server, 1, read_of("r1")).await;
+    (h, tx, rx, first, second)
+}
+
+/// Waits past the throttle window, then for the engine to catch up.
+async fn past_read_interval(tx: &UnboundedSender<Intent>, rx: &mut UnboundedReceiver<Output>) {
+    tokio::time::sleep(READ_INTERVAL + std::time::Duration::from_millis(500)).await;
+    settle(tx, rx).await;
+}
+
+#[tokio::test]
+async fn deferred_thread_read_waits_for_focus() {
+    let (h, tx, mut rx, first, second) = throttled_pane().await;
+    // A reply seen while focused, inside the window: deferred.
+    first.send(()).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 2)).await;
+    // Unfocused, another reply arrives that the user never sees.
+    tx.send(Intent::WindowFocused(false)).unwrap();
+    second.send(()).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 3)).await;
+    past_read_interval(&tx, &mut rx).await;
+    assert_eq!(count(&h.server, read_of("r1")).await, 1);
+
+    // Focus coming back marks it read, once.
+    tx.send(Intent::WindowFocused(true)).unwrap();
+    wait_requests(&h.server, 2, read_of("r1")).await;
+    past_read_interval(&tx, &mut rx).await;
+    assert_eq!(count(&h.server, read_of("r1")).await, 2);
+}
+
+#[tokio::test]
+async fn deferred_thread_read_sent_after_pane_closes() {
+    let (h, tx, mut rx, first, _second) = throttled_pane().await;
+    first.send(()).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 2)).await;
+    tx.send(Intent::CloseThread).unwrap();
+    until_view(&mut rx, |v| v.thread_pane.is_none()).await;
+    // The reply was seen while focused: its read still reaches the server.
+    wait_requests(&h.server, 2, read_of("r1")).await;
+    past_read_interval(&tx, &mut rx).await;
+    assert_eq!(count(&h.server, read_of("r1")).await, 2);
+}
+
+#[tokio::test]
+async fn deferred_read_of_closed_pane_waits_for_focus_then_is_sent() {
+    let (h, tx, mut rx, first, _second) = throttled_pane().await;
+    first.send(()).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 2)).await;
+    tx.send(Intent::CloseThread).unwrap();
+    tx.send(Intent::WindowFocused(false)).unwrap();
+    past_read_interval(&tx, &mut rx).await;
+    assert_eq!(count(&h.server, read_of("r1")).await, 1);
+
+    // Focus back, pane closed: the read seen while focused is sent once.
+    tx.send(Intent::WindowFocused(true)).unwrap();
+    wait_requests(&h.server, 2, read_of("r1")).await;
+    past_read_interval(&tx, &mut rx).await;
+    assert_eq!(count(&h.server, read_of("r1")).await, 2);
+}

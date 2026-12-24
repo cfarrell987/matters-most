@@ -1,6 +1,8 @@
 //! Threads: the thread pane and its read state, the Threads inbox, follow
 //! state and switching the reply mode.
 
+use std::collections::{HashMap, HashSet};
+
 use mm_api::{ApiError, Client, Preference, WsEvent};
 use tokio::time::Instant;
 
@@ -11,6 +13,24 @@ use crate::threads::Inbox;
 
 const CRT_CATEGORY: &str = "display_settings";
 const CRT_NAME: &str = "collapsed_reply_threads";
+
+/// Thread reads the user saw while focused that the throttle held back.
+#[derive(Default)]
+pub(super) struct HeldReads {
+    /// When each throttled thread was last read locally (ms since epoch):
+    /// the timestamp sent if the pane has closed by the time it goes out.
+    seen_at: HashMap<String, i64>,
+    /// Throttled reads that came due while unfocused: sent when focus
+    /// returns, pane open or not.
+    unfocused: HashSet<String>,
+}
+
+impl HeldReads {
+    fn sent(&mut self, root_id: &str) {
+        self.seen_at.remove(root_id);
+        self.unfocused.remove(root_id);
+    }
+}
 
 impl Engine {
     fn me_id(&self) -> Option<String> {
@@ -62,15 +82,21 @@ impl Engine {
             return Ok(false);
         }
         self.thread_read_due = false;
-        self.store.apply_thread_read(Some(&root_id), 0, 0, now_ms());
+        let seen_at = now_ms();
+        self.store.apply_thread_read(Some(&root_id), 0, 0, seen_at);
         self.emit();
+        self.thread_reads.seen_at.insert(root_id.clone(), seen_at);
         if !self
             .thread_read_throttle
             .admit(root_id.clone(), Instant::now())
         {
             return Ok(false);
         }
-        self.send_thread_read(client, root_id).await
+        let sent = self
+            .send_thread_read(client, root_id.clone(), seen_at)
+            .await?;
+        self.thread_reads.sent(&root_id);
+        Ok(sent)
     }
 
     /// The server call of a mark-thread-read. A refusal (threads turned off
@@ -79,14 +105,12 @@ impl Engine {
         &mut self,
         client: &Client,
         root_id: String,
+        at: i64,
     ) -> Result<bool, ApiError> {
         let (Some(me), Some(team)) = (self.me_id(), self.thread_team(&root_id)) else {
             return Ok(false);
         };
-        match client
-            .mark_thread_read(&me, &team, &root_id, now_ms())
-            .await
-        {
+        match client.mark_thread_read(&me, &team, &root_id, at).await {
             Ok(_) => Ok(true),
             Err(error @ ApiError::Http { .. }) => {
                 tracing::warn!(%error, "mark thread read refused");
@@ -112,19 +136,34 @@ impl Engine {
     }
 
     /// Focus came back: mark the open thread read if anything in it is
-    /// unread or arrived while unfocused.
+    /// unread or arrived while unfocused, then send the held reads of
+    /// threads since closed, as of when they were seen.
     pub(super) async fn focus_open_thread(&mut self, client: &Client) -> Result<(), ApiError> {
-        let Some(root_id) = self.store.open_thread.as_deref() else {
-            return Ok(());
-        };
-        let unread = self
-            .store
-            .threads
-            .get(root_id)
-            .is_some_and(|t| t.unread_replies > 0 || t.unread_mentions > 0);
-        if self.thread_read_due || unread {
-            self.read_open_thread(client).await?;
+        if let Some(root_id) = self.store.open_thread.as_deref() {
+            let unread = self
+                .store
+                .threads
+                .get(root_id)
+                .is_some_and(|t| t.unread_replies > 0 || t.unread_mentions > 0);
+            if self.thread_read_due || unread {
+                self.read_open_thread(client).await?;
+            }
         }
+        let held: Vec<String> = self.thread_reads.unfocused.iter().cloned().collect();
+        for root_id in held {
+            self.send_held_read(client, root_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends a throttled read as of when the user saw it. A network failure
+    /// queues it again (see [`Engine::send_thread_read`]).
+    async fn send_held_read(&mut self, client: &Client, root_id: String) -> Result<(), ApiError> {
+        self.thread_reads.unfocused.remove(&root_id);
+        let at = self.thread_reads.seen_at.get(&root_id).copied();
+        let at = at.unwrap_or_else(now_ms);
+        self.send_thread_read(client, root_id.clone(), at).await?;
+        self.thread_reads.sent(&root_id);
         Ok(())
     }
 
@@ -147,8 +186,20 @@ impl Engine {
         now: Instant,
     ) -> Result<(), ApiError> {
         for root_id in self.thread_read_throttle.take_due(now) {
-            if self.store.open_thread.as_deref() == Some(root_id.as_str()) {
-                self.send_thread_read(client, root_id).await?;
+            let open = self.store.open_thread.as_deref() == Some(root_id.as_str());
+            if !self.store.focused {
+                // Nothing is marked while unfocused: focus returning sends
+                // it (the open thread then as of that moment).
+                self.thread_read_throttle.forget(&root_id);
+                self.thread_read_due |= open;
+                self.thread_reads.unfocused.insert(root_id);
+            } else if open {
+                self.send_thread_read(client, root_id.clone(), now_ms())
+                    .await?;
+                self.thread_reads.sent(&root_id);
+            } else {
+                // Seen while focused, closed since: sent all the same.
+                self.send_held_read(client, root_id).await?;
             }
         }
         if !self.totals_throttle.take_due(now).is_empty() {
