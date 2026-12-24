@@ -126,4 +126,5 @@ point for the ~150 MB target, not a gate.
 | 2026-12-24 | release, 24b3d09 + live tests | 82,544 (Off-Topic open, 129 s idle) |
 | 2026-12-24 | release, login screen only | 78,468 |
 | 2026-12-24 | release, b9066ad (Plan 2 sidebar) | 91,238 (Town Square open, 30 s idle; PSS 48.5 MB) |
-| 2026-12-24 | release, 47593f0 (Plan 3 rich messages) | 122,408 (1,000-post Scroll Test fully scrolled, images and code loaded; PSS 80.8 MB) |
+| 2026-12-24 | release, 47593f0 (Plan 3 rich messages) | 122,408 (1,000-post Scroll Test fully scrolled, code blocks only, no images; PSS 80.8 MB) |
+| 2026-12-24 | release, fb4a2eb (Plan 3 fix wave) | 253,192 (Image Test: 80 file images + 40 rich posts, scrolled up/down/up; PSS 211.8 MB; peak 298,096). With `MALLOC_ARENA_MAX=1`: 195,068, PSS 153.6 MB, flat across passes. **Over the 150 MB target**: ~75 MB is the 48 MiB decoded cache plus its GPU texture copies, the rest of the default-allocator figure is glibc arena growth from decode threads |
