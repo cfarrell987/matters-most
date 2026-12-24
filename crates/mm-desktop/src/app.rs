@@ -21,6 +21,8 @@ pub struct App {
     load_older_pending: bool,
     /// Error from the last failed send, shown in the footer.
     send_error: Option<String>,
+    /// Last window focus state sent to the engine.
+    focused: bool,
 }
 
 #[derive(Clone)]
@@ -34,6 +36,8 @@ pub enum Message {
     LoginSubmit,
     TeamClicked(String),
     ChannelClicked(String),
+    CategoryClicked(String),
+    WindowFocus(bool),
     DraftChanged(String),
     DraftSubmit,
     ScrolledToTop,
@@ -55,6 +59,8 @@ impl fmt::Debug for Message {
             Message::LoginSubmit => f.write_str("LoginSubmit"),
             Message::TeamClicked(s) => f.debug_tuple("TeamClicked").field(s).finish(),
             Message::ChannelClicked(s) => f.debug_tuple("ChannelClicked").field(s).finish(),
+            Message::CategoryClicked(s) => f.debug_tuple("CategoryClicked").field(s).finish(),
+            Message::WindowFocus(b) => f.debug_tuple("WindowFocus").field(b).finish(),
             Message::DraftChanged(s) => f.debug_tuple("DraftChanged").field(s).finish(),
             Message::DraftSubmit => f.write_str("DraftSubmit"),
             Message::ScrolledToTop => f.write_str("ScrolledToTop"),
@@ -88,6 +94,7 @@ impl App {
             in_flight: None,
             load_older_pending: false,
             send_error: None,
+            focused: true,
         }
     }
 
@@ -116,6 +123,13 @@ impl App {
             Message::LoginSubmit => self.submit_login(),
             Message::TeamClicked(id) => self.send(Intent::SelectTeam(id)),
             Message::ChannelClicked(id) => self.send(Intent::OpenChannel(id)),
+            Message::CategoryClicked(id) => self.send(Intent::ToggleCategory(id)),
+            Message::WindowFocus(focused) => {
+                if self.focused != focused {
+                    self.focused = focused;
+                    self.send(Intent::WindowFocused(focused));
+                }
+            }
             Message::DraftChanged(s) => self.draft = s,
             Message::DraftSubmit => self.submit_draft(),
             Message::ScrolledToTop => {
@@ -134,6 +148,11 @@ impl App {
         let old = std::mem::replace(&mut self.view, view);
         self.load_older_pending = false;
         let new = &self.view;
+        if self.login.server.is_empty()
+            && let Some(server) = &new.last_server
+        {
+            self.login.server = server.clone();
+        }
         if old.session != new.session
             && !matches!(
                 new.session,
@@ -383,6 +402,46 @@ mod tests {
             },
         );
         assert_eq!(app.login.password, "");
+    }
+
+    #[test]
+    fn category_click_sends_toggle_intent() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::CategoryClicked("cat1".into()));
+        assert!(matches!(rx.try_recv(), Ok(Intent::ToggleCategory(c)) if c == "cat1"));
+    }
+
+    #[test]
+    fn focus_change_sends_intent_once() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::WindowFocus(true));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::WindowFocus(false));
+        let _ = app.update(Message::WindowFocus(false));
+        assert!(matches!(rx.try_recv(), Ok(Intent::WindowFocused(false))));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::WindowFocus(true));
+        assert!(matches!(rx.try_recv(), Ok(Intent::WindowFocused(true))));
+    }
+
+    #[test]
+    fn login_prefills_server_from_last_server() {
+        let view = ViewModel {
+            session: SessionState::LoggedOut { notice: None },
+            last_server: Some("https://mm.example.com".into()),
+            ..starting_view()
+        };
+        let (mut app, _rx) = app_with(view);
+        assert_eq!(app.login.server, "https://mm.example.com");
+
+        // A server the user typed is not overwritten.
+        let _ = app.update(Message::LoginServer("https://other".into()));
+        let view = ViewModel {
+            last_server: Some("https://mm.example.com".into()),
+            ..(*app.view).clone()
+        };
+        let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+        assert_eq!(app.login.server, "https://other");
     }
 
     #[test]

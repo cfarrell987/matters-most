@@ -29,3 +29,12 @@ pub fn engine_subscription() -> Subscription<Message> {
         })
     })
 }
+
+/// Window focus changes as `Message::WindowFocus`.
+pub fn focus_subscription() -> Subscription<Message> {
+    iced::event::listen_with(|event, _status, _id| match event {
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocus(true)),
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowFocus(false)),
+        _ => None,
+    })
+}
