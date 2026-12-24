@@ -116,10 +116,24 @@ localhost still works while it is off the bridge network).
 | Post edited via the API re-renders live | PASS | "edited live :tada:" appeared within ~2 s |
 | Sidebar carry-overs: long label cut, pill intact; team badge clear of initials | PASS (after fix 47593f0) | Initially the DM pill was crushed by a 21-char label and the team badge covered "TE"; rechecked with a 2-digit badge |
 
+## Plan 3b smoke results
+
+2026-12-24, release build at 5644f82, alice against the 11.4 preview server, driven with xdotool. Large images were served from a local `python3 -m http.server` and posted to Image Test as external markdown images.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| 12000×9000 baseline JPEG loads | PASS | DCT-scaled decode; no full-size buffer |
+| 12000×9000 progressive JPEG (108 MP) loads | PASS | Above the scaled-path threshold, so it takes the full decode under the 1.5 GiB coefficient ceiling. Process peak 770 MB during that one decode, back to ~131 MB afterwards (deferred `malloc_trim`) |
+| 10000×10000 16-bit grayscale PNG loads | PASS | Streamed row by row |
+| 80-image channel scrolled top/bottom/top | PASS | Flat 155.7 MB RSS / 113.6 MB PSS across passes (was 253 MB RSS and climbing before Plan 3b) |
+
+Not yet run: the side-by-side baseline against the official desktop app (needs a one-off sign-in), the first-frame theme check under both OS schemes, and a throttled-link check of the 30 s idle timeout.
+
 ## RSS baseline
 
-Idle RSS after 2 minutes with town-square open (`ps -o rss= -p <pid>`). Starting
-point for the ~150 MB target, not a gate.
+Our own RSS over time, per build (`ps -o rss= -p <pid>`). There is no fixed cap: the
+yardstick is the official desktop app measured through the same scenarios (see the
+spec's revised "Not slow and not heavy" anti-goal).
 
 | Date | Build | RSS (KB) |
 |------|-------|----------|
@@ -127,4 +141,5 @@ point for the ~150 MB target, not a gate.
 | 2026-12-24 | release, login screen only | 78,468 |
 | 2026-12-24 | release, b9066ad (Plan 2 sidebar) | 91,238 (Town Square open, 30 s idle; PSS 48.5 MB) |
 | 2026-12-24 | release, 47593f0 (Plan 3 rich messages) | 122,408 (1,000-post Scroll Test fully scrolled, code blocks only, no images; PSS 80.8 MB) |
-| 2026-12-24 | release, fb4a2eb (Plan 3 fix wave) | 253,192 (Image Test: 80 file images + 40 rich posts, scrolled up/down/up; PSS 211.8 MB; peak 298,096). With `MALLOC_ARENA_MAX=1`: 195,068, PSS 153.6 MB, flat across passes. **Over the 150 MB target**: ~75 MB is the 48 MiB decoded cache plus its GPU texture copies, the rest of the default-allocator figure is glibc arena growth from decode threads |
+| 2026-12-24 | release, fb4a2eb (Plan 3 fix wave) | 253,192 (Image Test: 80 file images + 40 rich posts, scrolled up/down/up; PSS 211.8 MB; peak 298,096). With `MALLOC_ARENA_MAX=1`: 195,068, PSS 153.6 MB, flat across passes. ~75 MB is the 48 MiB decoded cache plus its GPU texture copies, the rest of the default-allocator figure is glibc arena growth from decode threads |
+| 2026-12-24 | release, 5644f82 (Plan 3b: frugal decode, stale sweep, scale-aware boxes, `M_ARENA_MAX=2`, deferred trim) | 155,672 (same Image Test scenario, now also holding the three large images; PSS 113.6 MB; flat across passes; peak 770,300 during the 108 MP progressive decode) |
