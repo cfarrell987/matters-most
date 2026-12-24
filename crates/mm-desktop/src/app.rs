@@ -21,7 +21,7 @@ pub struct App {
     load_older_pending: bool,
     /// Error from the last failed send, shown in the footer.
     send_error: Option<String>,
-    /// Last window focus state sent to the engine.
+    /// Last window focus state the engine received.
     focused: bool,
 }
 
@@ -125,9 +125,9 @@ impl App {
             Message::ChannelClicked(id) => self.send(Intent::OpenChannel(id)),
             Message::CategoryClicked(id) => self.send(Intent::ToggleCategory(id)),
             Message::WindowFocus(focused) => {
-                if self.focused != focused {
+                // Only a delivered change counts, so the engine stays in sync.
+                if self.focused != focused && self.deliver(Intent::WindowFocused(focused)) {
                     self.focused = focused;
-                    self.send(Intent::WindowFocused(focused));
                 }
             }
             Message::DraftChanged(s) => self.draft = s,
@@ -164,6 +164,10 @@ impl App {
         }
         let was_in = matches!(old.session, SessionState::LoggedIn { .. });
         let is_in = matches!(new.session, SessionState::LoggedIn { .. });
+        if is_in && !was_in {
+            // A new session starts out focused in the engine.
+            self.send(Intent::WindowFocused(self.focused));
+        }
         if was_in && !is_in {
             self.draft.clear();
             self.in_flight = None;
@@ -175,10 +179,15 @@ impl App {
     }
 
     fn send(&self, intent: Intent) {
-        if let Some(intents) = &self.intents {
-            // A send error means the engine has stopped; nothing to do here.
-            let _ = intents.send(intent);
-        }
+        // A failed send means the engine has stopped; nothing to do here.
+        self.deliver(intent);
+    }
+
+    /// True if the engine received the intent (false once it has stopped).
+    fn deliver(&self, intent: Intent) -> bool {
+        self.intents
+            .as_ref()
+            .is_some_and(|intents| intents.send(intent).is_ok())
     }
 
     fn submit_login(&mut self) {
@@ -264,10 +273,12 @@ mod tests {
     }
 
     fn app_with(view: ViewModel) -> (App, UnboundedReceiver<Intent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let mut app = App::new();
         let _ = app.update(Message::EngineReady(tx));
         let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+        // Drop the focus state a signed-in view resends.
+        while rx.try_recv().is_ok() {}
         (app, rx)
     }
 
@@ -422,6 +433,39 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let _ = app.update(Message::WindowFocus(true));
         assert!(matches!(rx.try_recv(), Ok(Intent::WindowFocused(true))));
+    }
+
+    #[test]
+    fn failed_focus_send_does_not_update_focus_state() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::new();
+        let _ = app.update(Message::EngineReady(tx));
+        drop(rx);
+        let _ = app.update(Message::WindowFocus(false));
+        assert!(app.focused, "the engine never heard about the change");
+    }
+
+    #[test]
+    fn focus_resent_when_session_becomes_logged_in() {
+        let view = ViewModel {
+            session: SessionState::LoggedOut { notice: None },
+            ..starting_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(Message::WindowFocus(false));
+        assert!(matches!(rx.try_recv(), Ok(Intent::WindowFocused(false))));
+        // Signing in resets the engine's focus to true: tell it again.
+        set_session(
+            &mut app,
+            SessionState::LoggedIn {
+                username: "alice".into(),
+            },
+        );
+        assert!(matches!(rx.try_recv(), Ok(Intent::WindowFocused(false))));
+        assert!(rx.try_recv().is_err());
+        // Further views while signed in don't resend it.
+        let _ = app.update(Message::Engine(Output::View(Arc::new(logged_in_view()))));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

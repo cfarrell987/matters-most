@@ -217,6 +217,17 @@ fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, M
         .into()
 }
 
+/// A section's channel rows. Collapsed or not, every channel the core kept
+/// is shown: it already trimmed a collapsed section to unread, mentioned and
+/// open channels.
+fn rows<'a>(vm: &'a ViewModel, section: &'a SidebarSection) -> Vec<Element<'a, Message>> {
+    section
+        .channels
+        .iter()
+        .map(|c| channel_row(vm, c))
+        .collect()
+}
+
 fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
     let mut list = column![].spacing(2).padding(6);
     for section in &vm.sections {
@@ -226,10 +237,8 @@ fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
                 .style(button::text)
                 .on_press(Message::CategoryClicked(section.id.clone())),
         );
-        if !section.collapsed {
-            for channel in &section.channels {
-                list = list.push(channel_row(vm, channel));
-            }
+        for row in rows(vm, section) {
+            list = list.push(row);
         }
     }
     let list = scrollable(list).height(Fill);
@@ -374,6 +383,40 @@ mod tests {
         assert_eq!(section_header_text(&s), "▾ CHANNELS");
         s.collapsed = true;
         assert_eq!(section_header_text(&s), "▸ CHANNELS");
+    }
+
+    #[test]
+    fn collapsed_section_still_renders_the_channels_core_kept() {
+        // The core already trimmed a collapsed section to unread, mentioned
+        // and open channels; the view shows all of them.
+        let section = SidebarSection {
+            id: "c".into(),
+            title: "Channels".into(),
+            collapsed: true,
+            channels: vec![ChannelItem {
+                id: "c1".into(),
+                label: "Town Square".into(),
+                kind: ChannelType::Open,
+                unread: false,
+                mentions: 0,
+                muted: false,
+                presence: None,
+            }],
+        };
+        let vm = ViewModel {
+            session: mm_core::SessionState::LoggedIn {
+                username: "alice".into(),
+            },
+            connection: ConnState::Connected,
+            teams: vec![],
+            current_team: None,
+            sections: vec![section.clone()],
+            last_server: None,
+            open_channel: Some("c1".into()),
+            posts: vec![],
+            error: None,
+        };
+        assert_eq!(rows(&vm, &section).len(), 1);
     }
 
     #[test]
