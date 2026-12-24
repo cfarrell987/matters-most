@@ -2082,6 +2082,58 @@ async fn hello_clears_failed_media() {
     .await;
 }
 
+/// Moves the paused clock on by 30 s and lets the engine catch up.
+async fn advance_30s() {
+    tokio::time::advance(Duration::from_secs(30)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn engine_sweeps_on_interval() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .respond_with(png_response(8, 8))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let mut config = h.config();
+    // Nothing reaches the network while the clock is paused: with pending
+    // I/O a paused clock jumps ahead on its own.
+    let day = Duration::from_secs(86_400);
+    config.presence_interval = day;
+    config.ws.ping_interval = day;
+    config.ws.idle_timeout = day;
+    let (tx, mut rx) = h.start_with(config);
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let key = file_key("f1");
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &key).is_some()).await;
+    tokio::time::pause();
+    // On screen: the app re-sends it every 30 s, so 20 minutes on it is
+    // still there (`stale_after` is 15 min with this little ingest).
+    for _ in 0..40 {
+        advance_30s().await;
+        tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    }
+    advance_30s().await;
+    while let Ok(out) = rx.try_recv() {
+        if let Output::View(v) = out {
+            assert!(ready_size(&v, &key).is_some(), "evicted while in use");
+        }
+    }
+    // Off screen: a sweep evicts it once it has been unused for 15 min.
+    for _ in 0..32 {
+        advance_30s().await;
+    }
+    until_view(&mut rx, |v| logged_in(v) && media_of(v, &key).is_none()).await;
+}
+
 #[tokio::test]
 async fn open_channel_by_name_opens_member_channel() {
     let h = Harness::quiet().await;

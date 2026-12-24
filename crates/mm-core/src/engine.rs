@@ -179,7 +179,7 @@ enum Event {
     Intent(Intent),
     Ws(Box<Option<Result<WsEvent, ApiError>>>),
     Timer(TimerKind),
-    Media(media::Done),
+    Media(media::MediaEvent),
     Shutdown,
 }
 
@@ -308,7 +308,7 @@ impl Engine {
                     None => Event::Shutdown,
                 },
                 ws = next_ws(&mut self.ws) => Event::Ws(Box::new(ws)),
-                Some(done) = self.media.rx.recv() => Event::Media(done),
+                media = self.media.next() => Event::Media(media),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
                 kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
                     Event::Timer(kind)
@@ -321,7 +321,7 @@ impl Engine {
                 Event::Intent(intent) => self.handle_intent(intent).await,
                 Event::Ws(event) => self.handle_ws(*event).await,
                 Event::Timer(kind) => self.timer_fired(kind).await,
-                Event::Media(done) => self.media.done(done),
+                Event::Media(event) => self.media.handle(event),
                 Event::Shutdown => break,
             }
             self.emit();

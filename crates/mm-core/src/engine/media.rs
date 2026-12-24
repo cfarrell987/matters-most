@@ -1,14 +1,18 @@
 //! Image fetching for the engine: one spawned task per wanted key, at most
 //! `MAX_FETCHES` images fetching or fetched but not yet decoded, and
 //! `MAX_DECODES` decodes at once, decoding off the async threads. Results
-//! come back to the engine loop as `Event::Media`.
+//! come back to the engine loop as `Event::Media`, as do the periodic
+//! sweeps of stale images.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use mm_api::{Client, ExternalFetcher};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::time::{Interval, MissedTickBehavior};
 
 use super::Engine;
+use crate::heap;
 use crate::media::{Image, MediaCache, decode};
 use crate::rich::MediaKey;
 
@@ -22,10 +26,24 @@ const MAX_DECODES: usize = 1;
 /// Decode box for pictures: 400 x 300 logical px at 2x.
 const PICTURE_BOX: (u32, u32) = (800, 600);
 const EMOJI_BOX: (u32, u32) = (64, 64);
+/// How often stale images are swept out.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A finished fetch: the session generation it was started in, the key and
 /// the decoded image or why it failed.
 pub(super) type Done = (u64, MediaKey, Result<Image, String>);
+
+/// What the engine loop hears from `Media::next`.
+pub(super) enum MediaEvent {
+    Done(Done),
+    Sweep,
+}
+
+/// The engine's clock as a `std` instant, so a paused tokio clock (in
+/// tests) moves the cache's notion of time too.
+fn now() -> std::time::Instant {
+    tokio::time::Instant::now().into_std()
+}
 
 pub(super) struct Media {
     pub(super) cache: MediaCache,
@@ -35,9 +53,10 @@ pub(super) struct Media {
     /// Kept across resets, so an earlier session's decode still counts.
     decodes: Arc<Semaphore>,
     tx: mpsc::UnboundedSender<Done>,
-    pub(super) rx: mpsc::UnboundedReceiver<Done>,
+    rx: mpsc::UnboundedReceiver<Done>,
     /// Bumped on every reset, so results of an earlier session are dropped.
     generation: u64,
+    sweeps: Interval,
 }
 
 impl Media {
@@ -46,6 +65,9 @@ impl Media {
             .inspect_err(|error| tracing::warn!(%error, "no external image client"))
             .ok();
         let (tx, rx) = mpsc::unbounded_channel();
+        let first = tokio::time::Instant::now() + SWEEP_INTERVAL;
+        let mut sweeps = tokio::time::interval_at(first, SWEEP_INTERVAL);
+        sweeps.set_missed_tick_behavior(MissedTickBehavior::Delay);
         Media {
             cache: MediaCache::new(MEDIA_BUDGET),
             fetcher,
@@ -54,22 +76,54 @@ impl Media {
             tx,
             rx,
             generation: 0,
+            sweeps,
         }
     }
 
     /// Forgets every image; results still in flight will be ignored, and
-    /// their downloads no longer hold up the next session's.
+    /// their downloads no longer hold up the next session's. The freed
+    /// memory goes back to the OS.
     pub(super) fn reset(&mut self) {
         self.cache.clear();
         self.generation += 1;
         self.fetches = Arc::new(Semaphore::new(MAX_FETCHES));
+        heap::trim();
+    }
+
+    /// The next finished fetch, or the next sweep when it is due.
+    pub(super) async fn next(&mut self) -> MediaEvent {
+        tokio::select! {
+            Some(done) = self.rx.recv() => MediaEvent::Done(done),
+            _ = self.sweeps.tick() => MediaEvent::Sweep,
+        }
+    }
+
+    pub(super) fn handle(&mut self, event: MediaEvent) {
+        match event {
+            MediaEvent::Done(done) => self.done(done),
+            MediaEvent::Sweep => {
+                self.sweep(now());
+            }
+        }
     }
 
     /// Takes in a finished fetch unless it belongs to an earlier session.
-    pub(super) fn done(&mut self, (generation, key, result): Done) {
+    fn done(&mut self, (generation, key, result): Done) {
         if generation == self.generation {
-            self.cache.finish(key, result);
+            self.cache.finish(key, result, now());
         }
+    }
+
+    /// Evicts stale images; if any went, returns the freed memory to the OS.
+    /// Returns how many went (the engine emits the view after every event,
+    /// so their removal shows at once).
+    fn sweep(&mut self, now: std::time::Instant) -> usize {
+        let evicted = self.cache.sweep(now);
+        if evicted > 0 {
+            tracing::debug!(evicted, "stale media swept");
+            heap::trim();
+        }
+        evicted
     }
 }
 
@@ -81,7 +135,7 @@ impl Engine {
             return;
         };
         let media = &mut self.media;
-        for key in media.cache.wanted(keys) {
+        for key in media.cache.wanted(keys, now()) {
             let client = client.clone();
             let fetcher = media.fetcher.clone();
             let fetches = Arc::clone(&media.fetches);

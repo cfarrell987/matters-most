@@ -67,6 +67,9 @@ pub enum Message {
     PostHidden(String),
     /// Collapsed posts came back near the viewport: render them in full again.
     SpacerShown(Vec<String>),
+    /// Every 30 s while signed in: mark what is on screen as used, so the
+    /// engine's stale-media sweep never takes a visible image.
+    MediaTick,
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -101,6 +104,7 @@ impl fmt::Debug for Message {
             }
             Message::PostHidden(id) => f.debug_tuple("PostHidden").field(id).finish(),
             Message::SpacerShown(ids) => f.debug_tuple("SpacerShown").field(&ids.len()).finish(),
+            Message::MediaTick => f.write_str("MediaTick"),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -232,9 +236,32 @@ impl App {
                     self.heights.remove(id);
                 }
             }
+            Message::MediaTick => self.retouch_visible_media(),
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    /// Whether the main view is up (the media tick runs only then).
+    pub fn logged_in(&self) -> bool {
+        matches!(self.view.session, SessionState::LoggedIn { .. })
+    }
+
+    /// Sends the `Ready` media of the visible posts so the engine marks them
+    /// as used; nothing if there are none.
+    fn retouch_visible_media(&self) {
+        let keys: Vec<MediaKey> = self
+            .view
+            .posts
+            .iter()
+            .filter(|p| self.visible.contains(&p.id))
+            .flat_map(|p| &p.body.media)
+            .filter(|k| matches!(self.view.media.get(*k), Some(MediaState::Ready(_))))
+            .cloned()
+            .collect();
+        if !keys.is_empty() {
+            self.send(Intent::LoadMedia(keys));
+        }
     }
 
     fn apply_view(&mut self, view: Arc<ViewModel>) {
@@ -814,6 +841,51 @@ mod tests {
         let (mut app, mut rx) = app_with(view_with_media(&[a, b], media));
         let _ = app.update(shown("p1", 40.0));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn visible_media_retouched_on_tick() {
+        let (a, b, c) = (ext("a"), ext("b"), ext("c"));
+        let mut view = view_with_media(
+            std::slice::from_ref(&a),
+            vec![
+                (a.clone(), ready()),
+                (b.clone(), MediaState::Loading),
+                (c.clone(), ready()),
+            ],
+        );
+        // p2 is still loading; p3 is ready but off screen.
+        for (id, key) in [("p2", &b), ("p3", &c)] {
+            let mut post = view.posts[0].clone();
+            let mut body = (*post.body).clone();
+            body.media = vec![key.clone()];
+            post.id = id.into();
+            post.body = Arc::new(body);
+            view.posts.push(post);
+        }
+        let (mut app, mut rx) = app_with(view);
+        // Nothing on screen: the tick sends nothing.
+        let _ = app.update(Message::MediaTick);
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(shown("p1", 40.0));
+        let _ = app.update(shown("p2", 40.0));
+        while rx.try_recv().is_ok() {}
+        // Only the visible post's `Ready` key is marked as used again.
+        let _ = app.update(Message::MediaTick);
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [a.clone()]));
+        assert!(rx.try_recv().is_err());
+        // Scrolled away: nothing is sent.
+        let _ = app.update(Message::PostHidden("p1".into()));
+        let _ = app.update(Message::PostHidden("p2".into()));
+        let _ = app.update(Message::MediaTick);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn media_tick_only_while_logged_in() {
+        let (app, _rx) = app_with(logged_in_view());
+        assert!(app.logged_in());
+        assert!(!App::new().logged_in());
     }
 
     #[test]

@@ -5,24 +5,45 @@ mod main_view;
 mod rich_view;
 mod virtual_list;
 
+use std::time::Duration;
+
 use iced::Subscription;
 use tracing_subscriber::EnvFilter;
 
 use crate::app::{App, Message};
 use crate::bridge::{engine_subscription, focus_subscription};
 
+/// How often the app marks on-screen images as used; the engine sweeps
+/// stale ones on the same cadence.
+const MEDIA_TICK: Duration = Duration::from_secs(30);
+
 fn main() -> iced::Result {
+    // glibc gives each thread that allocates under contention its own arena
+    // (up to 8 per core), and decode threads otherwise grow extra arenas
+    // whose freed memory is never returned. Two keeps contention low.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: called first, before any other thread exists or allocates.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+
     // RUST_LOG picks the filter; by default only warnings and errors.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     iced::application(App::boot, App::update, App::view)
         .title("matters-most")
-        .subscription(|_| {
+        .subscription(|app: &App| {
+            let media_tick = if app.logged_in() {
+                iced::time::every(MEDIA_TICK).map(|_| Message::MediaTick)
+            } else {
+                Subscription::none()
+            };
             Subscription::batch([
                 engine_subscription(),
                 focus_subscription(),
                 iced::system::theme_changes().map(Message::SystemTheme),
+                media_tick,
             ])
         })
         // The app follows the OS colour scheme itself: rich text needs it.
