@@ -56,7 +56,7 @@ async fn live_post_roundtrip_over_websocket() {
 
     let wait = async {
         while let Some(event) = ws.next_event().await {
-            if let Ok(WsEvent::Posted(p)) = event
+            if let Ok(WsEvent::Posted { post: p, .. }) = event
                 && p.id == post.id
             {
                 return p;

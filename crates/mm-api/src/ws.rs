@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::ApiError;
-use crate::models::Post;
+use crate::models::{Channel, Post, Preference, SidebarCategory};
 
 /// Installs the process-wide rustls CryptoProvider (aws-lc-rs, the one reqwest
 /// uses) exactly once. Both aws-lc-rs and ring are compiled in, so rustls
@@ -29,9 +30,39 @@ pub enum WsEvent {
         server_version: String,
         connection_id: String,
     },
-    Posted(Post),
+    /// `mentions` is empty when absent; `team_id` is `""` for DMs/GMs.
+    Posted {
+        post: Post,
+        mentions: Vec<String>,
+        team_id: String,
+    },
     PostEdited(Post),
     PostDeleted(Post),
+    ChannelsViewed {
+        times: HashMap<String, i64>,
+    },
+    CategoriesUpdated(Vec<SidebarCategory>),
+    CategoriesChanged {
+        team_id: String,
+    },
+    /// `user_id` is `""` for direct/group channels (the observer is added).
+    ChannelJoined {
+        channel_id: String,
+        user_id: String,
+    },
+    ChannelLeft {
+        channel_id: String,
+        user_id: String,
+    },
+    ChannelUpdated(Channel),
+    ChannelDeleted {
+        channel_id: String,
+    },
+    StatusChanged {
+        user_id: String,
+        status: String,
+    },
+    PreferencesChanged(Vec<Preference>),
     Other(String),
 }
 
@@ -41,14 +72,49 @@ struct RawEvent {
     event: Option<String>,
     #[serde(default)]
     data: serde_json::Value,
+    #[serde(default)]
+    broadcast: serde_json::Value,
+}
+
+/// Decodes a field whose value is itself a JSON document inside a string.
+fn decode_inner<T: serde::de::DeserializeOwned>(
+    data: &serde_json::Value,
+    field: &str,
+) -> Result<T, ApiError> {
+    let text = data
+        .get(field)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::Decode(format!("event data has no {field} string")))?;
+    serde_json::from_str(text).map_err(|e| ApiError::Decode(e.to_string()))
 }
 
 fn decode_post(data: &serde_json::Value) -> Result<Post, ApiError> {
-    let text = data
-        .get("post")
+    decode_inner(data, "post")
+}
+
+fn string_in(value: &serde_json::Value, name: &str) -> String {
+    value
+        .get(name)
         .and_then(|v| v.as_str())
-        .ok_or_else(|| ApiError::Decode("event data has no post string".into()))?;
-    serde_json::from_str(text).map_err(|e| ApiError::Decode(e.to_string()))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// `name` from `first`, or from `second` when `first` lacks it or has it empty.
+fn either_of(first: &serde_json::Value, second: &serde_json::Value, name: &str) -> String {
+    let value = string_in(first, name);
+    if value.is_empty() {
+        string_in(second, name)
+    } else {
+        value
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Parses one text frame. `None` for action replies (no `event`).
@@ -57,21 +123,72 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
     let Some(event) = raw.event else {
         return Ok(None);
     };
-    let str_field = |name: &str| {
-        raw.data
-            .get(name)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
+    let data = &raw.data;
+    let broadcast = &raw.broadcast;
+    let str_field = |name: &str| string_in(data, name);
+    let either = |name: &str, fallback: &serde_json::Value| either_of(data, fallback, name);
     Ok(Some(match event.as_str() {
         "hello" => WsEvent::Hello {
             server_version: str_field("server_version"),
             connection_id: str_field("connection_id"),
         },
-        "posted" => WsEvent::Posted(decode_post(&raw.data)?),
-        "post_edited" => WsEvent::PostEdited(decode_post(&raw.data)?),
-        "post_deleted" => WsEvent::PostDeleted(decode_post(&raw.data)?),
+        "posted" => {
+            // Absent mentions mean none; a present but malformed string is an error.
+            let mentions = if data.get("mentions").is_some() {
+                decode_inner(data, "mentions")?
+            } else {
+                Vec::new()
+            };
+            WsEvent::Posted {
+                post: decode_post(data)?,
+                mentions,
+                team_id: str_field("team_id"),
+            }
+        }
+        "post_edited" => WsEvent::PostEdited(decode_post(data)?),
+        "post_deleted" => WsEvent::PostDeleted(decode_post(data)?),
+        "multiple_channels_viewed" => {
+            let times = data
+                .get("channel_times")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| ApiError::Decode(e.to_string()))?
+                .unwrap_or_default();
+            WsEvent::ChannelsViewed { times }
+        }
+        "channel_viewed" => WsEvent::ChannelsViewed {
+            times: HashMap::from([(str_field("channel_id"), now_ms())]),
+        },
+        "sidebar_category_updated" => {
+            WsEvent::CategoriesUpdated(decode_inner(data, "updatedCategories")?)
+        }
+        "sidebar_category_created"
+        | "sidebar_category_deleted"
+        | "sidebar_category_order_updated" => WsEvent::CategoriesChanged {
+            team_id: either_of(broadcast, data, "team_id"),
+        },
+        "direct_added" | "group_added" => WsEvent::ChannelJoined {
+            channel_id: string_in(broadcast, "channel_id"),
+            user_id: String::new(),
+        },
+        "user_added" => WsEvent::ChannelJoined {
+            channel_id: either("channel_id", broadcast),
+            user_id: str_field("user_id"),
+        },
+        "user_removed" => WsEvent::ChannelLeft {
+            channel_id: either("channel_id", broadcast),
+            user_id: either("user_id", broadcast),
+        },
+        "channel_updated" => WsEvent::ChannelUpdated(decode_inner(data, "channel")?),
+        "channel_deleted" => WsEvent::ChannelDeleted {
+            channel_id: str_field("channel_id"),
+        },
+        "status_change" => WsEvent::StatusChanged {
+            user_id: str_field("user_id"),
+            status: str_field("status"),
+        },
+        "preferences_changed" => WsEvent::PreferencesChanged(decode_inner(data, "preferences")?),
         _ => WsEvent::Other(event),
     }))
 }

@@ -731,12 +731,14 @@ impl Engine {
                 self.set_conn(ConnState::Connected);
                 self.run_catch_up(&client).await
             }
-            WsEvent::Posted(post) | WsEvent::PostEdited(post) | WsEvent::PostDeleted(post) => {
+            WsEvent::Posted { post, .. }
+            | WsEvent::PostEdited(post)
+            | WsEvent::PostDeleted(post) => {
                 self.store.upsert_post(post);
                 self.emit();
                 self.fetch_missing_users(&client).await
             }
-            WsEvent::Other(_) => Ok(()),
+            _ => Ok(()),
         };
         if let Err(error) = result {
             self.rest_failed(error);
