@@ -3,24 +3,26 @@
 
 mod connection;
 mod effects;
+mod media;
+mod session;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mm_api::{ApiError, Client, User, WsConfig, WsConnection, WsEvent};
+use mm_api::{ApiError, Client, WsConfig, WsConnection, WsEvent};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::session::{SavedSession, TokenStore};
+use crate::rich::MediaKey;
+use crate::session::TokenStore;
 use crate::store::Store;
 use crate::view::{ConnState, SessionState, ViewModel, build_view};
 use effects::{Throttle, now_ms};
 
 const EXPIRED_NOTICE: &str = "Session expired, please sign in again";
-const WRONG_PASSWORD_NOTICE: &str = "Wrong username or password";
 const UNREACHABLE: &str = "Can't reach server";
 
 #[derive(Clone)]
@@ -43,6 +45,12 @@ pub enum Intent {
     WindowFocused(bool),
     /// Flip a sidebar category's collapsed flag (category id).
     ToggleCategory(String),
+    /// Fetch images for posts coming into view.
+    LoadMedia(Vec<MediaKey>),
+    /// Open the current team's channel with this `name`, if a member.
+    OpenChannelByName(String),
+    /// The window's display scale factor: images decode to fit it.
+    SetScale(f32),
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -72,6 +80,9 @@ impl fmt::Debug for Intent {
             Intent::Logout => f.write_str("Logout"),
             Intent::WindowFocused(on) => f.debug_tuple("WindowFocused").field(on).finish(),
             Intent::ToggleCategory(id) => f.debug_tuple("ToggleCategory").field(id).finish(),
+            Intent::LoadMedia(keys) => f.debug_tuple("LoadMedia").field(keys).finish(),
+            Intent::OpenChannelByName(n) => f.debug_tuple("OpenChannelByName").field(n).finish(),
+            Intent::SetScale(s) => f.debug_tuple("SetScale").field(s).finish(),
         }
     }
 }
@@ -169,8 +180,9 @@ enum TimerKind {
 
 enum Event {
     Intent(Intent),
-    Ws(Option<Result<WsEvent, ApiError>>),
+    Ws(Box<Option<Result<WsEvent, ApiError>>>),
     Timer(TimerKind),
+    Media(media::MediaEvent),
     Shutdown,
 }
 
@@ -202,6 +214,9 @@ struct Engine {
     /// Kept (and only ever lowered) until a catch-up succeeds, because REST
     /// results seen in the meantime move `Store::newest_seen_at` past the gap.
     catch_up_since: Option<i64>,
+    /// Set when the initial load opens the socket; the first `Hello` after
+    /// it takes it and refreshes only what counts unreads.
+    fresh_load: bool,
     last_view: Option<ViewModel>,
     /// Server to prefill on the login form; kept across sign-outs.
     last_server: Option<String>,
@@ -213,6 +228,7 @@ struct Engine {
     presence_at: Option<Instant>,
     view_throttle: Throttle<String>,
     unreads_throttle: Throttle<()>,
+    media: media::Media,
 }
 
 /// Waits for the next WebSocket event, or forever when there is no socket.
@@ -274,11 +290,13 @@ impl Engine {
             reconnect_attempt: 0,
             catch_up_attempt: 0,
             catch_up_since: None,
+            fresh_load: false,
             last_view: None,
             last_server: None,
             hello_seen: false,
             drops_before_hello: 0,
             presence_at: None,
+            media: media::Media::new(),
         }
     }
 
@@ -293,7 +311,8 @@ impl Engine {
                     Some(intent) => Event::Intent(intent),
                     None => Event::Shutdown,
                 },
-                ws = next_ws(&mut self.ws) => Event::Ws(ws),
+                ws = next_ws(&mut self.ws) => Event::Ws(Box::new(ws)),
+                media = self.media.next() => Event::Media(media),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
                 kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
                     Event::Timer(kind)
@@ -304,8 +323,9 @@ impl Engine {
             };
             match event {
                 Event::Intent(intent) => self.handle_intent(intent).await,
-                Event::Ws(event) => self.handle_ws(event).await,
+                Event::Ws(event) => self.handle_ws(*event).await,
                 Event::Timer(kind) => self.timer_fired(kind).await,
+                Event::Media(event) => self.media.handle(event),
                 Event::Shutdown => break,
             }
             self.emit();
@@ -338,6 +358,7 @@ impl Engine {
             &self.session,
             &self.conn,
             self.error.as_deref(),
+            self.media.cache.snapshot(),
         );
         view.last_server = self.last_server.clone();
         if self.last_view.as_ref() == Some(&view) {
@@ -355,37 +376,6 @@ impl Engine {
     fn set_conn(&mut self, conn: ConnState) {
         self.conn = conn;
         self.emit();
-    }
-
-    /// Forgets everything about the signed-in session (not the saved token).
-    fn reset(&mut self) {
-        self.client = None;
-        self.store = Store::default();
-        self.paging.clear();
-        self.ws = None;
-        self.timer = None;
-        self.catch_up_timer = None;
-        self.resume_attempt = 0;
-        self.reconnect_attempt = 0;
-        self.catch_up_attempt = 0;
-        self.catch_up_since = None;
-        self.error = None;
-        self.conn = ConnState::Offline;
-        self.hello_seen = false;
-        self.drops_before_hello = 0;
-        self.presence_at = None;
-        self.view_throttle.clear();
-        self.unreads_throttle.clear();
-    }
-
-    /// The token was rejected: clear it and ask for a new sign-in.
-    fn expire(&mut self) {
-        tracing::info!("session rejected by server; signing out");
-        self.config.token_store.clear();
-        self.reset();
-        self.set_session(SessionState::LoggedOut {
-            notice: Some(EXPIRED_NOTICE.to_string()),
-        });
     }
 
     /// Handles a failed REST call outside login/send: 401 signs out,
@@ -408,61 +398,6 @@ impl Engine {
         }
     }
 
-    fn set_me(&mut self, me: User) {
-        self.store.users.insert(me.id.clone(), me.clone());
-        self.session = SessionState::LoggedIn {
-            username: me.username.clone(),
-        };
-        self.store.me = Some(me);
-    }
-
-    async fn startup(&mut self) {
-        let Some(saved) = self.config.token_store.load() else {
-            self.session = SessionState::LoggedOut { notice: None };
-            return;
-        };
-        self.last_server = Some(saved.server.clone());
-        match Client::new(&saved.server) {
-            Ok(client) => {
-                self.client = Some(client.with_token(saved.token));
-                self.resume().await;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "saved session has an unusable server url");
-                self.config.token_store.clear();
-                self.session = SessionState::LoggedOut { notice: None };
-            }
-        }
-    }
-
-    /// Fetches `users/me` (unless signed in already) and runs the initial
-    /// load; on a non-401 failure retries with the backoff.
-    async fn resume(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if !matches!(self.session, SessionState::LoggedIn { .. }) {
-            match client.me().await {
-                Ok(me) => self.set_me(me),
-                Err(error) => return self.resume_failed(error),
-            }
-        }
-        if let Err(error) = self.initial_load().await {
-            self.resume_failed(error);
-        }
-    }
-
-    fn resume_failed(&mut self, error: ApiError) {
-        if error == ApiError::Unauthorized {
-            return self.expire();
-        }
-        tracing::warn!(%error, "initial load failed; will retry");
-        self.error = Some(describe(&error));
-        self.resume_attempt += 1;
-        let delay = self.config.backoff.delay(self.resume_attempt);
-        self.timer = Some((Instant::now() + delay, TimerKind::Resume));
-    }
-
     async fn handle_intent(&mut self, intent: Intent) {
         match intent {
             Intent::Login {
@@ -481,103 +416,10 @@ impl Engine {
             Intent::Logout => self.logout().await,
             Intent::WindowFocused(focused) => self.window_focused(focused).await,
             Intent::ToggleCategory(id) => self.toggle_category(id).await,
+            Intent::LoadMedia(keys) => self.load_media(&keys),
+            Intent::OpenChannelByName(name) => self.open_channel_by_name(&name).await,
+            Intent::SetScale(scale) => self.media.set_scale(scale),
         }
-    }
-
-    async fn login(&mut self, server: &str, login_id: &str, password: &str, mfa: Option<&str>) {
-        self.reset();
-        self.set_session(SessionState::LoggingIn);
-        let mut client = match Client::new(server) {
-            Ok(client) => {
-                self.last_server = Some(client.server_url().to_string());
-                client
-            }
-            Err(error) => {
-                return self.set_session(SessionState::LoggedOut {
-                    notice: Some(describe(&error)),
-                });
-            }
-        };
-        let me = match client.login(login_id, password, mfa).await {
-            Ok(me) => me,
-            Err(ApiError::MfaRequired) => return self.set_session(SessionState::MfaNeeded),
-            Err(ApiError::Unauthorized) => {
-                return self.set_session(SessionState::LoggedOut {
-                    notice: Some(WRONG_PASSWORD_NOTICE.to_string()),
-                });
-            }
-            Err(error) => {
-                tracing::warn!(%error, "login failed");
-                return self.set_session(SessionState::LoggedOut {
-                    notice: Some(describe(&error)),
-                });
-            }
-        };
-        let saved = SavedSession {
-            server: client.server_url().to_string(),
-            token: client.token().unwrap_or_default().to_string(),
-        };
-        if let Err(error) = self.config.token_store.save(&saved) {
-            tracing::warn!(%error, "could not save the session");
-        }
-        self.client = Some(client);
-        self.set_me(me);
-        self.emit();
-        self.resume().await;
-    }
-
-    async fn initial_load(&mut self) -> Result<(), ApiError> {
-        let client = self.client.clone().ok_or(ApiError::Unauthorized)?;
-        let mut teams = client.my_teams().await?;
-        teams.sort_by(|a, b| {
-            a.display_name
-                .to_lowercase()
-                .cmp(&b.display_name.to_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        self.store.teams = teams;
-        let current_ok = self
-            .store
-            .current_team
-            .as_ref()
-            .is_some_and(|id| self.store.teams.iter().any(|t| &t.id == id));
-        if !current_ok {
-            self.store.current_team = self.store.teams.first().map(|t| t.id.clone());
-        }
-        self.emit();
-        self.error = None;
-        // Only teams and the current team's channels, members and categories
-        // are required; any other failure shows an error and is skipped.
-        if let Some(config) = self.optional(client.client_config().await)? {
-            self.store.crt_server = config.collapsed_threads;
-        }
-        for p in self
-            .optional(client.my_preferences().await)?
-            .unwrap_or_default()
-        {
-            self.store.preferences.insert((p.category, p.name), p.value);
-        }
-        if let Some(team_id) = self.store.current_team.clone() {
-            self.sync_team(&client, &team_id).await?;
-        }
-        self.resume_attempt = 0;
-        let opened = self.open_default(&client).await;
-        self.optional(opened)?;
-        self.unreads_throttle.note((), Instant::now());
-        let unreads = self.fetch_team_unreads(&client).await;
-        self.optional(unreads)?;
-        let presence = self.poll_presence(&client).await;
-        self.optional(presence)?;
-        let users = self.fetch_missing_users(&client).await;
-        self.optional(users)?;
-        self.emit();
-        if self.ws.is_none() && self.timer.is_none() {
-            // Posts between the load and the first `Hello` would be missed.
-            let seen = self.store.newest_seen_at;
-            self.catch_up_since = (seen > 0).then_some(seen);
-            self.connect_ws().await;
-        }
-        Ok(())
     }
 
     /// Loads a team's channels, members and categories if needed, then opens
@@ -665,6 +507,7 @@ impl Engine {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.media.cache.clear_failed();
         let result = async {
             self.show_channel(&client, channel_id).await?;
             self.fetch_missing_users(&client).await
@@ -718,26 +561,6 @@ impl Engine {
                 });
             }
         }
-    }
-
-    async fn logout(&mut self) {
-        if let Some(client) = self.client.clone() {
-            let revoke = async move {
-                if let Err(error) = client.logout().await {
-                    tracing::debug!(%error, "logout request failed; signing out locally");
-                }
-            };
-            if matches!(self.session, SessionState::LoggedIn { .. }) {
-                revoke.await;
-            } else {
-                // Still starting: the server is unreachable or failing, so
-                // revoke in the background and sign out locally now.
-                tokio::spawn(revoke);
-            }
-        }
-        self.config.token_store.clear();
-        self.reset();
-        self.set_session(SessionState::LoggedOut { notice: None });
     }
 }
 

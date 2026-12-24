@@ -1,7 +1,9 @@
 //! Normalised client state with the ordering and merge rules for posts.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use crate::rich::{RichPost, rich_post};
 use mm_api::{
     Channel, ChannelMember, ChannelType, Post, PostList, SidebarCategories, Team, TeamUnread, User,
 };
@@ -14,6 +16,8 @@ pub struct Store {
     pub team_channels: HashMap<String, Vec<String>>,
     pub users: HashMap<String, User>,
     pub posts: HashMap<String, Post>,
+    /// Parsed once on ingest; same keys as `posts`, minus deleted posts.
+    pub rich: HashMap<String, Arc<RichPost>>,
     pub channel_posts: HashMap<String, Vec<String>>,
     pub open_channel: Option<String>,
     pub newest_seen_at: i64,
@@ -40,6 +44,7 @@ impl Default for Store {
             team_channels: HashMap::new(),
             users: HashMap::new(),
             posts: HashMap::new(),
+            rich: HashMap::new(),
             channel_posts: HashMap::new(),
             open_channel: None,
             newest_seen_at: 0,
@@ -100,6 +105,7 @@ impl Store {
         if let Some(post_ids) = self.channel_posts.remove(channel_id) {
             for id in post_ids {
                 self.posts.remove(&id);
+                self.rich.remove(&id);
                 self.counted_posts.remove(&id);
             }
         }
@@ -147,6 +153,12 @@ impl Store {
         let id = post.id.clone();
         let create_at = post.create_at;
         let deleted = post.delete_at > 0;
+        let unchanged = self.posts.get(&id).is_some_and(|old| *old == post);
+        if deleted {
+            self.rich.remove(&id);
+        } else if !(unchanged && self.rich.contains_key(&id)) {
+            self.rich.insert(id.clone(), Arc::new(rich_post(&post)));
+        }
         self.posts.insert(id.clone(), post);
 
         let list = self
@@ -290,6 +302,70 @@ mod tests {
             message: id.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn upsert_parses_once() {
+        let mut s = Store::default();
+        s.upsert_post(post("p1", 10, 10));
+        let first = s.rich["p1"].clone();
+        s.upsert_post(post("p1", 10, 10));
+        assert!(Arc::ptr_eq(&first, &s.rich["p1"]));
+    }
+
+    #[test]
+    fn edited_post_is_reparsed() {
+        let mut s = Store::default();
+        s.upsert_post(post("p1", 10, 10));
+        let first = s.rich["p1"].clone();
+        let mut edited = post("p1", 10, 20);
+        edited.message = "new text".into();
+        s.upsert_post(edited);
+        assert!(!Arc::ptr_eq(&first, &s.rich["p1"]));
+        assert_ne!(first.blocks, s.rich["p1"].blocks);
+        // An older update does not replace it.
+        let kept = s.rich["p1"].clone();
+        s.upsert_post(post("p1", 10, 15));
+        assert!(Arc::ptr_eq(&kept, &s.rich["p1"]));
+    }
+
+    #[test]
+    fn same_update_at_new_metadata_is_reparsed() {
+        let mut s = Store::default();
+        s.upsert_post(post("p1", 10, 10));
+        let first = s.rich["p1"].clone();
+        let mut changed = post("p1", 10, 10);
+        changed.metadata.files = vec![mm_api::FileInfo {
+            id: "f1".into(),
+            name: "a.png".into(),
+            mime_type: "image/png".into(),
+            width: 4,
+            height: 4,
+            ..Default::default()
+        }];
+        s.upsert_post(changed);
+        assert!(!Arc::ptr_eq(&first, &s.rich["p1"]));
+        assert_eq!(s.rich["p1"].files.len(), 1);
+    }
+
+    #[test]
+    fn deleted_post_drops_rich() {
+        let mut s = Store::default();
+        s.upsert_post(post("p1", 10, 10));
+        assert!(s.rich.contains_key("p1"));
+        let mut gone = post("p1", 10, 20);
+        gone.delete_at = 20;
+        s.upsert_post(gone);
+        assert!(!s.rich.contains_key("p1"));
+    }
+
+    #[test]
+    fn dropping_channel_drops_rich() {
+        let mut s = Store::default();
+        s.set_channels("t1", vec![named("c1")]);
+        s.upsert_post(post("p1", 10, 10));
+        s.remove_channel("c1");
+        assert!(s.rich.is_empty());
     }
 
     fn user(id: &str, name: &str) -> User {

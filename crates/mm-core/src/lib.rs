@@ -1,5 +1,10 @@
 mod engine;
 mod events;
+mod heap;
+mod highlight;
+pub mod markdown;
+mod media;
+mod rich;
 mod session;
 mod sidebar;
 mod store;
@@ -8,6 +13,9 @@ mod view;
 
 pub use engine::*;
 pub use events::*;
+pub use highlight::{highlight, highlight_blocks};
+pub use media::*;
+pub use rich::*;
 pub use session::*;
 pub use sidebar::*;
 pub use store::*;

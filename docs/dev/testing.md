@@ -99,13 +99,72 @@ localhost still works while it is off the bridge network).
 | Cut the server off (`docker network disconnect`), mention alice in unopened Off-Topic, reconnect: row bold with pill | PASS (after fix 9557159) | Off-Topic bold with 1, team badge 1, "Connected"; DM mentions no longer counted on the team badge (ruling R3) |
 | Revoke alice's sessions while running: login screen, server prefilled | PASS | Expired notice 46 s after the revoke (three drops before Hello, then `users/me` → 401); server field prefilled. Fixes the Plan 1 known gap |
 
+## Plan 3 smoke results
+
+2026-12-24, release build at 47593f0, alice against the 11.4 preview server, driven with xdotool.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| `post_rich.json` post: bold/italic/strike, highlighted Rust, `@alice`, `~Town Square`, 😄, `redsq` image, 64×48 file image, attachment with red bar, field and inert button | PASS | Own mention highlighted; custom emoji inline (the rest of that line wraps below it, known limitation) |
+| Bare image link shows the image inline | PASS | 800×600 PNG shown at 400×300 with transparency. Clicking it to open the browser was not run (it would open a tab in the user's browser); the scheme check is unit-tested |
+| `~town-square` click switches channel | PASS | Opened Town Square |
+| Emoji-only message is jumbo | PASS | `:smile: :tada:` at 32 px |
+| System header change is a grey line | PASS | |
+| Consecutive posts by one user within 5 min are grouped | PASS | One author header over the seeded run |
+| 1,000-post channel (`scripts/seed-posts.sh scroll-test 1000`): scroll to the top and back, drag the scrollbar | PASS | All pages loaded, no blank spacers after a scrollbar drag to mid-list; 3 s total CPU for the whole session |
+| Light/dark: code legible | PASS (after fix 47593f0) | Initially string tokens were dark green on the dark code background; now mixed toward the text colour until contrast ≥ 4.5 (3.5 for comments) in both themes; the unit test asserts ≥ 3.0 |
+| Post edited via the API re-renders live | PASS | "edited live :tada:" appeared within ~2 s |
+| Sidebar carry-overs: long label cut, pill intact; team badge clear of initials | PASS (after fix 47593f0) | Initially the DM pill was crushed by a 21-char label and the team badge covered "TE"; rechecked with a 2-digit badge |
+
+## Plan 3b smoke results
+
+2026-12-24, release build at 5644f82, alice against the 11.4 preview server, driven with xdotool. Large images were served from a local `python3 -m http.server` and posted to Image Test as external markdown images.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| 12000×9000 baseline JPEG loads | PASS | DCT-scaled decode; no full-size buffer |
+| 12000×9000 progressive JPEG (108 MP) loads | PASS | Above the scaled-path threshold, so it takes the full decode under the 1.5 GiB coefficient ceiling. Process peak 770 MB during that one decode, back to ~131 MB afterwards (deferred `malloc_trim`) |
+| 10000×10000 16-bit grayscale PNG loads | PASS | Streamed row by row |
+| 80-image channel scrolled top/bottom/top | PASS | Flat 155.7 MB RSS / 113.6 MB PSS across passes (was 253 MB RSS and climbing before Plan 3b) |
+
+Not yet run: the first-frame theme check under both OS schemes, and a throttled-link check of the 30 s idle timeout.
+
+## Baseline: official desktop app vs matters-most
+
+2026-12-24. matters-most at 5644f82 (release). Official Mattermost Desktop v6.3.2 (Electron 43), built from source and run isolated from the owner's own install: fake HOME and XDG folders, its own `--dataDir`, basic password store, autostart off (`~/dev/mm-baseline/run-baseline.sh`).
+
+Both clients were signed in as alice on the 11.4 test server, in a 1024×768 window, and driven through identical input by `scripts/bench-vs-official.sh`.
+
+Measurement method:
+- Memory is the PSS summed over the whole process tree (every Electron process for the official app), taken at the end of each scenario.
+- The peak is sampled once a second, so short decode spikes can fall between samples.
+- CPU is user plus system time across the tree for the scenario.
+- "Visually complete" is when the window first matches its settled frame.
+
+| Scenario | matters-most | Official app | Ratio |
+|----------|--------------|--------------|-------|
+| Startup: window shown / visually complete | 0.13 s / 0.35 s | 0.45 s / 3.33 s | 9.5× faster to complete |
+| Idle 2 min in Off-Topic: PSS, CPU | 72.7 MB, 0.0 s | 534.5 MB (peak 605), 0.7 s | 7.4× less memory |
+| Scroll Test, 1,000 posts (750 wheel ticks up, 750 down): PSS, CPU | 80.4 MB, 3.6 s | 598.3 MB (peak 1,032), 38.2 s | 7.4× less memory, 10.6× less CPU |
+| Image Test, 80 images (top/bottom/top): PSS, CPU | 109.5 MB (peak 114, sampled), 2.3 s | 585.7 MB (peak 696), 14.6 s | 5.3× less memory, 6.3× less CPU |
+| Switch through 5 channels: PSS, CPU | 141.5 MB, 0.2 s | 669.0 MB, 1.2 s | 4.7× less memory |
+
+Notes:
+- **Image Test workloads differ.** The official app showed broken-image boxes for the three huge external test images (12000×9000 JPEG, 108 MP progressive JPEG, 10000×10000 PNG). Those are served from `127.0.0.1:8099` on the host, which the server container can't reach to fetch image metadata. matters-most fetched and decoded all three, so it did strictly more work in that scenario.
+- **The decode spike is missed by the sampler.** The 108 MP progressive decode briefly took matters-most to about 770 MB earlier (see Plan 3b smoke); the 1 s sampler didn't catch it.
+- **RSS summed over Electron's processes double-counts shared pages** (1.6–1.7 GB). PSS is the fair comparison.
+
 ## RSS baseline
 
-Idle RSS after 2 minutes with town-square open (`ps -o rss= -p <pid>`). Starting
-point for the ~150 MB target, not a gate.
+Our own RSS over time, per build (`ps -o rss= -p <pid>`). There is no fixed cap: the
+yardstick is the official desktop app measured through the same scenarios (see the
+spec's revised "Not slow and not heavy" anti-goal).
 
 | Date | Build | RSS (KB) |
 |------|-------|----------|
 | 2026-12-24 | release, 24b3d09 + live tests | 82,544 (Off-Topic open, 129 s idle) |
 | 2026-12-24 | release, login screen only | 78,468 |
 | 2026-12-24 | release, b9066ad (Plan 2 sidebar) | 91,238 (Town Square open, 30 s idle; PSS 48.5 MB) |
+| 2026-12-24 | release, 47593f0 (Plan 3 rich messages) | 122,408 (1,000-post Scroll Test fully scrolled, code blocks only, no images; PSS 80.8 MB) |
+| 2026-12-24 | release, fb4a2eb (Plan 3 fix wave) | 253,192 (Image Test: 80 file images + 40 rich posts, scrolled up/down/up; PSS 211.8 MB; peak 298,096). With `MALLOC_ARENA_MAX=1`: 195,068, PSS 153.6 MB, flat across passes. ~75 MB is the 48 MiB decoded cache plus its GPU texture copies, the rest of the default-allocator figure is glibc arena growth from decode threads |
+| 2026-12-24 | release, 5644f82 (Plan 3b: frugal decode, stale sweep, scale-aware boxes, `M_ARENA_MAX=2`, deferred trim) | 155,672 (same Image Test scenario, now also holding the three large images; PSS 113.6 MB; flat across passes; peak 770,300 during the 108 MP progressive decode) |

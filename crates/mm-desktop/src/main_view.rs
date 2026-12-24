@@ -1,19 +1,36 @@
 //! The signed-in screen: teams, channel sidebar, message list, compose and
 //! status line. Also the "Connecting…" placeholder.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
-use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
-use iced::{Center, Color, Element, Fill, Font, Length, Theme};
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    Space, button, column, container, row, rule, scrollable, sensor, stack, text, text_input,
+};
+use iced::{Center, Color, Element, Fill, Font, Length, Right, Theme, Top};
 use mm_api::ChannelType;
+use mm_core::markdown::Block;
 use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
 
 use crate::app::Message;
+use crate::rich_view::{ImageHandles, post_body};
+use crate::virtual_list::{MEASURE_ANTICIPATE, Measured, Slot, anticipate_for, plan_ranges};
 
-const TEAM_COLUMN_WIDTH: f32 = 56.0;
+const TEAM_COLUMN_WIDTH: f32 = 64.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
 /// Within this relative distance of the top, scrolling asks for older posts.
 const TOP_THRESHOLD: f32 = 0.02;
+/// Gap between message rows; a spacer for several posts adds back the gaps
+/// it swallowed.
+const ROW_SPACING: f32 = 8.0;
+/// A post counts as visible this far outside the viewport, so media loads
+/// and rows expand before they scroll into sight.
+const ANTICIPATE: f32 = 600.0;
+/// Collapsed spacers re-expand only when nearly on screen, so every post
+/// they stand for lies inside [`ANTICIPATE`] and reports itself.
+const SPACER_ANTICIPATE: f32 = 100.0;
 
 /// Formats epoch milliseconds as `HH:MM` in the given time zone.
 pub fn format_time<Tz: TimeZone>(millis: i64, tz: &Tz) -> String
@@ -46,6 +63,18 @@ pub fn initials(name: &str) -> String {
 /// near the top.
 pub fn near_top(relative_y: f32) -> bool {
     relative_y >= 1.0 - TOP_THRESHOLD
+}
+
+/// Longest sidebar label, in characters.
+const LABEL_MAX_CHARS: usize = 28;
+
+/// Cuts `label` to `max_chars` characters (never inside one) and appends
+/// `…` when something was cut.
+pub fn truncate_label(label: &str, max_chars: usize) -> String {
+    match label.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &label[..end]),
+        None => label.to_string(),
+    }
 }
 
 /// Text of a mention pill; `None` when there is nothing to show.
@@ -85,9 +114,14 @@ fn bold() -> Font {
 }
 
 fn pill<'a>(label: String) -> Element<'a, Message> {
-    container(text(label).size(12).style(|theme: &Theme| text::Style {
-        color: Some(theme.extended_palette().danger.base.text),
-    }))
+    container(
+        text(label)
+            .size(12)
+            .wrapping(Wrapping::None)
+            .style(|theme: &Theme| text::Style {
+                color: Some(theme.extended_palette().danger.base.text),
+            }),
+    )
     .padding([0, 6])
     .style(|theme: &Theme| {
         container::Style::default()
@@ -144,13 +178,16 @@ pub fn view<'a>(
     draft: &'a str,
     sending: bool,
     send_error: Option<&'a str>,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
+    measured: Measured<'a>,
 ) -> Element<'a, Message> {
     let body = row![
         teams(vm),
         rule::vertical(1),
         sidebar(vm),
         rule::vertical(1),
-        centre(vm, draft, sending)
+        centre(vm, draft, sending, images, theme, measured)
     ]
     .height(Fill);
 
@@ -159,27 +196,38 @@ pub fn view<'a>(
 
 fn team_button<'a>(vm: &'a ViewModel, team: &'a TeamItem) -> Element<'a, Message> {
     let current = vm.current_team.as_deref() == Some(team.id.as_str());
-    let mut content = row![
-        text(initials(&team.display_name))
-            .align_x(Center)
-            .width(Fill)
-    ]
-    .align_y(Center)
-    .spacing(2);
-    if let Some(label) = mention_pill_text(team.mentions) {
-        content = content.push(pill(label));
-    } else if team.unread {
-        content = content.push(text("●").size(8));
-    }
-    button(content)
+    let initials = text(initials(&team.display_name))
+        .align_x(Center)
+        .width(Fill);
+    let team_id = team.id.clone();
+    let main = button(initials)
         .width(Fill)
         .style(if current {
             button::primary
         } else {
             button::secondary
         })
-        .on_press(Message::TeamClicked(team.id.clone()))
-        .into()
+        .on_press(Message::TeamClicked(team_id));
+    // The button is inset so its outer corner is free for the badge, which
+    // overlaps the corner and edge only, never the initials.
+    let base = container(main).padding(iced::Padding {
+        top: 8.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 0.0,
+    });
+    let badge: Option<Element<'a, Message>> = match mention_pill_text(team.mentions) {
+        Some(label) => Some(pill(label)),
+        None => team.unread.then(|| text("●").size(8).into()),
+    };
+    match badge {
+        Some(badge) => stack![
+            base,
+            container(badge).width(Fill).align_x(Right).align_y(Top)
+        ]
+        .into(),
+        None => base.into(),
+    }
 }
 
 fn teams(vm: &ViewModel) -> Element<'_, Message> {
@@ -199,16 +247,22 @@ fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, M
             .width(Length::Fixed(14.0))
             .into()
     };
-    let mut label = text(&channel.label);
+    let mut label = text(truncate_label(&channel.label, LABEL_MAX_CHARS))
+        .wrapping(Wrapping::None)
+        .width(Fill);
     if row_bold(channel.unread, channel.muted) {
         label = label.font(bold());
     }
     if channel.muted && !open {
         label = label.style(text::secondary);
     }
-    let mut content = row![prefix, label].spacing(6).align_y(Center);
+    // The label takes the remaining width and is clipped; the pill keeps its
+    // full size.
+    let mut content = row![prefix, container(label).width(Fill).clip(true)]
+        .spacing(6)
+        .align_y(Center);
     if let Some(p) = mention_pill_text(channel.mentions) {
-        content = content.push(Space::new().width(Fill)).push(pill(p));
+        content = content.push(pill(p));
     }
     button(content)
         .width(Fill)
@@ -252,7 +306,14 @@ fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
         .into()
 }
 
-fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, Message> {
+fn centre<'a>(
+    vm: &'a ViewModel,
+    draft: &'a str,
+    sending: bool,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
+    measured: Measured<'a>,
+) -> Element<'a, Message> {
     let label = vm
         .open_channel
         .as_deref()
@@ -270,10 +331,51 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     }))
     .padding(10);
 
-    let posts = column(vm.posts.iter().map(post_row))
-        .spacing(8)
-        .padding(10)
-        .width(Fill);
+    // Ids are borrowed from the view; a message clones one only when it
+    // fires (`on_hide` takes its message up front).
+    let ids = vm.posts.iter().map(|p| p.id.as_str());
+    let rows = plan_ranges(ids, measured.visible, |id| measured.height(id))
+        .into_iter()
+        .map(|(slot, range)| match slot {
+            Slot::Post(i) => {
+                let post = &vm.posts[i];
+                let id = post.id.as_str();
+                let shown = sensor(post_row(post, vm, images, theme))
+                    .key_ref(id)
+                    .anticipate(anticipate_for(ANTICIPATE, measured.reach(id)))
+                    .on_show(move |size| Message::PostShown(id.to_owned(), size))
+                    .on_resize(move |size| Message::PostResized(id.to_owned(), size))
+                    .on_hide(Message::PostHidden(post.id.clone()));
+                if measured.needs_measure(id) {
+                    // Reports the size from anywhere, for the inner sensor's
+                    // anticipation. Gone once measured: its own key type
+                    // gives the inner sensor fresh state then, so it checks
+                    // again with the full height.
+                    sensor(shown)
+                        .key(MeasureKey::of(id))
+                        .anticipate(MEASURE_ANTICIPATE)
+                        .on_show(move |size| Message::PostMeasured(id.to_owned(), size))
+                        .into()
+                } else {
+                    shown.into()
+                }
+            }
+            Slot::Spacer(height) => {
+                let first = vm.posts[range.start].id.as_str();
+                let height = height + ROW_SPACING * (range.len().saturating_sub(1)) as f32;
+                // Keyed apart from post sensors (another key type) so no
+                // state carries over.
+                sensor(Space::new().width(Fill).height(Length::Fixed(height)))
+                    .key(SpacerKey::of(first))
+                    .anticipate(anticipate_for(SPACER_ANTICIPATE, Some(height)))
+                    .on_show(move |_| Message::SpacerShown {
+                        first: first.to_owned(),
+                        range: range.clone(),
+                    })
+                    .into()
+            }
+        });
+    let posts = column(rows).spacing(ROW_SPACING).padding(10).width(Fill);
     let list = scrollable(posts)
         .anchor_bottom()
         .height(Fill)
@@ -304,21 +406,74 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     .into()
 }
 
-fn post_row(post: &PostItem) -> Element<'_, Message> {
+/// A spacer sensor's key: a hash of the first post it covers, so it needs
+/// no allocation.
+#[derive(Clone, PartialEq)]
+struct SpacerKey(u64);
+
+impl SpacerKey {
+    fn of(first: &str) -> SpacerKey {
+        SpacerKey(hash_id(first))
+    }
+}
+
+/// A measuring sensor's key: a hash of its post's id.
+#[derive(Clone, PartialEq)]
+struct MeasureKey(u64);
+
+impl MeasureKey {
+    fn of(id: &str) -> MeasureKey {
+        MeasureKey(hash_id(id))
+    }
+}
+
+fn hash_id(id: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
+}
+
+/// A system post's text: its paragraphs joined by spaces.
+fn system_text(post: &PostItem) -> String {
+    post.body
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Paragraph(inlines) => {
+                Some(inlines.iter().map(|i| i.text.as_str()).collect::<String>())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn post_row<'a>(
+    post: &'a PostItem,
+    vm: &'a ViewModel,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = if post.is_system {
+        text(system_text(post))
+            .style(text::secondary)
+            .font(Font {
+                style: FontStyle::Italic,
+                ..Font::DEFAULT
+            })
+            .into()
+    } else {
+        post_body(post, vm, images, theme)
+    };
+    if post.continuation {
+        return body;
+    }
     let author = text(&post.author).font(Font {
         weight: Weight::Bold,
         ..Font::DEFAULT
     });
     let time = text(format_time(post.create_at, &Local)).style(text::secondary);
-    let message = if post.is_system {
-        text(&post.message).style(text::secondary).font(Font {
-            style: FontStyle::Italic,
-            ..Font::DEFAULT
-        })
-    } else {
-        text(&post.message)
-    };
-    column![row![author, time].spacing(8).align_y(Center), message]
+    column![row![author, time].spacing(8).align_y(Center), body]
         .spacing(2)
         .into()
 }
@@ -346,6 +501,21 @@ mod tests {
         assert_eq!(format_time(millis, &utc), "13:05");
         assert_eq!(format_time(millis, &plus_two), "15:05");
         assert_eq!(format_time(millis, &minus_five_thirty), "07:35");
+    }
+
+    #[test]
+    fn truncate_label_rules() {
+        assert_eq!(truncate_label("general", 28), "general");
+        let exact = "a".repeat(28);
+        assert_eq!(truncate_label(&exact, 28), exact);
+        let long = "b".repeat(29);
+        assert_eq!(truncate_label(&long, 28), format!("{}…", "b".repeat(28)));
+        // Multibyte characters are cut on a char boundary.
+        let wide = "日本語".repeat(10);
+        let cut = truncate_label(&wide, 28);
+        assert_eq!(cut.chars().count(), 29);
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate_label("日本語", 3), "日本語");
     }
 
     #[test]
@@ -415,6 +585,8 @@ mod tests {
             open_channel: Some("c1".into()),
             posts: vec![],
             error: None,
+            media: Default::default(),
+            me_username: String::new(),
         };
         assert_eq!(rows(&vm, &section).len(), 1);
     }

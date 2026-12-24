@@ -8,8 +8,8 @@ use mm_api::{
     SidebarCategory, Team, User, UserStatus, WsConfig,
 };
 use mm_core::{
-    Backoff, ChannelItem, ConnState, EngineConfig, Intent, MemoryStore, Output, Presence,
-    SavedSession, SessionState, SidebarSection, TokenStore, ViewModel, spawn,
+    Backoff, ChannelItem, ConnState, EngineConfig, Intent, MediaKey, MediaState, MemoryStore,
+    Output, Presence, SavedSession, SessionState, SidebarSection, TokenStore, ViewModel, spawn,
 };
 use serde_json::json;
 use support::{Step, WsScript, spawn_ws_server_seq};
@@ -613,7 +613,10 @@ async fn websocket_posted_appears_in_view() {
     tx.send(h.login()).unwrap();
     let v = until_view(&mut rx, |v| post_ids(v) == ["p1", "p2"]).await;
     assert_eq!(v.posts[1].author, "bob");
-    assert_eq!(v.posts[1].message, "live!");
+    let mm_core::markdown::Block::Paragraph(inlines) = &v.posts[1].body.blocks[0] else {
+        panic!("expected a paragraph");
+    };
+    assert_eq!(inlines[0].text, "live!");
 }
 
 #[tokio::test]
@@ -1483,7 +1486,7 @@ async fn select_team_loads_its_sidebar_and_refreshes_team_unreads() {
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
     let unread_path = "/api/v4/users/me/teams/unread";
-    // The initial load and the first `Hello` each refresh once.
+    // The initial load and the first `Hello` read them; nothing else since.
     wait_requests(&h.server, 2, |r| r.url.path() == unread_path).await;
     let before = h
         .server
@@ -1524,6 +1527,84 @@ async fn mount_team_state(
 const MEMBERS_PATH: &str = "/api/v4/users/me/teams/t_acme/channels/members";
 
 #[tokio::test]
+async fn first_hello_refreshes_unreads_not_categories() {
+    let (send_hello, wait_hello) = gate();
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        wait_hello,
+        Step::Text(hello()),
+    ])])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    // Loaded, but the socket has not said `Hello` yet.
+    let v = until_view(&mut rx, |v| logged_in(v) && !v.posts.is_empty()).await;
+    assert_ne!(v.connection, ConnState::Connected);
+    let town = find_item(&v, "c_town").unwrap();
+    assert!(!town.unread && town.mentions == 0, "{town:?}");
+    assert!(!find_item(&v, "c_aaa").unwrap().unread);
+    let zed = v.teams.iter().find(|t| t.id == "t_zed").unwrap();
+    assert!(!zed.unread && zed.mentions == 0, "{zed:?}");
+
+    // Between the load and the `Hello`: a mention in Town Square, a plain
+    // post in the unopened Aaa secret, and a mention in team Zed.
+    let mut chans = workspace_channels();
+    for c in chans.iter_mut().filter(|c| c.id != "c_off") {
+        c.total_msg_count = 1;
+        c.total_msg_count_root = 1;
+        c.last_post_at = 400;
+    }
+    let mut town = member("c_town");
+    town.mention_count = 1;
+    town.mention_count_root = 1;
+    mount_team_state(
+        &h.server,
+        chans,
+        vec![town, member("c_aaa"), member("c_off")],
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/unread"))
+        .respond_with(ok_json(json!([{
+            "team_id": "t_zed",
+            "msg_count": 2,
+            "mention_count": 1,
+            "msg_count_root": 2,
+            "mention_count_root": 1,
+        }])))
+        .with_priority(5)
+        .mount(&h.server)
+        .await;
+    send_hello.send(()).unwrap();
+    let v = until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected
+            && find_item(v, "c_town").is_some_and(|c| c.mentions == 1)
+            && find_item(v, "c_aaa").is_some_and(|c| c.unread)
+            && v.teams.iter().any(|t| t.id == "t_zed" && t.mentions == 1)
+    })
+    .await;
+    assert!(find_item(&v, "c_town").unwrap().unread);
+    assert!(v.teams.iter().find(|t| t.id == "t_zed").unwrap().unread);
+    assert_eq!(
+        v.teams.iter().find(|t| t.id == "t_acme").unwrap().mentions,
+        1
+    );
+    // The catch-up of posts since the load runs after the counts.
+    wait_requests(&h.server, 1, |r| {
+        r.url.query_pairs().any(|(k, _)| k == "since")
+    })
+    .await;
+    let reqs = h.server.received_requests().await.unwrap();
+    let count = |path: &str| reqs.iter().filter(|r| r.url.path() == path).count();
+    // Load and `Hello` each read the counts; categories only the load.
+    assert_eq!(count("/api/v4/users/me/teams/t_acme/channels"), 2);
+    assert_eq!(count(MEMBERS_PATH), 2);
+    assert_eq!(count("/api/v4/users/me/teams/unread"), 2);
+    assert_eq!(count(CATEGORIES_PATH), 1);
+}
+
+#[tokio::test]
 async fn reconnect_resyncs_unreads_of_unopened_channels() {
     let (close_first, wait_close) = gate();
     let h = Harness::new(vec![
@@ -1537,7 +1618,7 @@ async fn reconnect_resyncs_unreads_of_unopened_channels() {
     tx.send(h.login()).unwrap();
     let v = until_view(&mut rx, loaded).await;
     assert!(!find_item(&v, "c_town").unwrap().unread);
-    // The initial load and the first `Hello` each read the members.
+    // The initial load and the first `Hello` read the members.
     wait_requests(&h.server, 2, |r| r.url.path() == MEMBERS_PATH).await;
     wait_requests(&h.server, 1, view_of("c_off")).await;
 
@@ -1577,7 +1658,7 @@ async fn reconnect_resyncs_unreads_of_unopened_channels() {
     .await;
     assert_eq!(v.open_channel.as_deref(), Some("c_off"));
     wait_requests(&h.server, 2, view_of("c_off")).await;
-    wait_requests(&h.server, 3, |r| r.url.path() == CATEGORIES_PATH).await;
+    wait_requests(&h.server, 2, |r| r.url.path() == CATEGORIES_PATH).await;
 }
 
 #[tokio::test]
@@ -1782,8 +1863,8 @@ async fn toggle_category_saves_onto_a_fresh_copy() {
     let (tx, mut rx) = h.start();
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
-    // The initial load and the first `Hello` have read the categories.
-    wait_requests(&h.server, 2, |r| r.url.path() == CATEGORIES_PATH).await;
+    // The initial load has read the categories.
+    wait_requests(&h.server, 1, |r| r.url.path() == CATEGORIES_PATH).await;
     // Meanwhile another client moved Aaa secret to the top.
     let mut fresh = workspace_categories(&[]);
     fresh.categories[0].channel_ids = vec!["c_aaa".into(), "c_off".into(), "c_town".into()];
@@ -1808,4 +1889,450 @@ async fn toggle_category_saves_onto_a_fresh_copy() {
     // The second PUT (collapsed: false) has no mock: it fails and reverts.
     let v = until_view(&mut rx, |v| v.error.is_some()).await;
     assert!(section(&v, "cat_chans").unwrap().collapsed);
+}
+
+/// A solid `width` x `height` PNG.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn png_response(width: u32, height: u32) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(png(width, height), "image/png")
+}
+
+fn file_key(id: &str) -> MediaKey {
+    MediaKey::FilePreview(id.into())
+}
+
+fn media_of<'a>(v: &'a ViewModel, key: &MediaKey) -> Option<&'a MediaState> {
+    v.media.get(key)
+}
+
+/// The dimensions of `key` once it is `Ready`.
+fn ready_size(v: &ViewModel, key: &MediaKey) -> Option<(u32, u32)> {
+    match media_of(v, key) {
+        Some(MediaState::Ready(img)) => Some((img.width, img.height)),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn load_media_fetches_file_preview_and_reports_ready() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(png_response(1600, 1200))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/emoji/e1/image"))
+        .respond_with(png_response(128, 128))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert_eq!(v.me_username, "me");
+    let emoji = MediaKey::Emoji("e1".into());
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), emoji.clone()]))
+        .unwrap();
+    let v = until_view(&mut rx, |v| {
+        media_of(v, &file_key("f1")) == Some(&MediaState::Loading)
+    })
+    .await;
+    assert!(media_of(&v, &emoji).is_some());
+    let v = until_view(&mut rx, |v| {
+        ready_size(v, &file_key("f1")).is_some() && ready_size(v, &emoji).is_some()
+    })
+    .await;
+    // Pictures fit 800x600, custom emoji 64x64.
+    assert_eq!(ready_size(&v, &file_key("f1")), Some((800, 600)));
+    assert_eq!(ready_size(&v, &emoji), Some((64, 64)));
+}
+
+#[tokio::test]
+async fn load_media_failure_marks_failed() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f404/preview"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&h.server)
+        .await;
+    // HTML served as an image.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/fhtml/preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("<html></html>", "image/png"))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let keys = [file_key("f404"), file_key("fhtml")];
+    tx.send(Intent::LoadMedia(keys.to_vec())).unwrap();
+    let v = until_view(&mut rx, |v| {
+        keys.iter()
+            .all(|k| media_of(v, k) == Some(&MediaState::Failed))
+    })
+    .await;
+    // A failure is a view state, not an error banner.
+    assert_eq!(v.error, None);
+}
+
+#[tokio::test]
+async fn duplicate_load_media_fetches_once() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    for id in ["f1", "f2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v4/files/{id}/preview")))
+            .respond_with(png_response(4, 4))
+            .mount(&h.server)
+            .await;
+    }
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), file_key("f1")]))
+        .unwrap();
+    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("f1")).is_some()).await;
+    // Ready already: asking again fetches nothing. `f2` marks the point
+    // where the engine has handled this intent.
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), file_key("f2")]))
+        .unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("f2")).is_some()).await;
+    let fetched = h
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/v4/files/f1/preview")
+        .count();
+    assert_eq!(fetched, 1);
+}
+
+/// One connection to `gated_image_server`.
+struct Gated {
+    /// Fires when the request has been read.
+    arrived: oneshot::Receiver<()>,
+    /// Fire to send the response.
+    release: oneshot::Sender<()>,
+    /// Fires once the client has read the response and hung up.
+    consumed: oneshot::Receiver<()>,
+}
+
+/// An HTTP server on 127.0.0.1 answering its i-th connection with
+/// `bodies[i]` (a PNG), each only once released, so a test orders responses
+/// explicitly. Returns its base URL.
+fn gated_image_server(bodies: Vec<Vec<u8>>) -> (String, Vec<Gated>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut gates = Vec::new();
+    let mut ends = Vec::new();
+    for body in bodies {
+        let (arrived_tx, arrived) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel::<()>();
+        let (consumed_tx, consumed) = oneshot::channel();
+        gates.push(Gated {
+            arrived,
+            release,
+            consumed,
+        });
+        ends.push((body, arrived_tx, release_rx, consumed_tx));
+    }
+    std::thread::spawn(move || {
+        for (body, arrived, release, consumed) in ends {
+            let Ok((mut tcp, _)) = listener.accept() else {
+                return;
+            };
+            // Each connection waits on its own thread, so the next is
+            // accepted meanwhile.
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tcp.read(&mut buf).unwrap();
+                    assert!(n > 0, "request cut short");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let _ = arrived.send(());
+                if release.blocking_recv().is_err() {
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                tcp.write_all(head.as_bytes()).unwrap();
+                tcp.write_all(&body).unwrap();
+                let _ = tcp.shutdown(std::net::Shutdown::Write);
+                while tcp.read(&mut buf).is_ok_and(|n| n > 0) {}
+                let _ = consumed.send(());
+            });
+        }
+    });
+    (base, gates)
+}
+
+#[tokio::test]
+async fn logout_drops_late_media_results() {
+    // One quiet socket per session.
+    let quiet = || WsScript::frames(vec![hello()], false);
+    let h = Harness::new(vec![quiet(), quiet()]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/logout"))
+        .respond_with(ok_json(json!({"status": "OK"})))
+        .mount(&h.server)
+        .await;
+    // The first session's fetch answers 1600x1200 (800x600 once decoded),
+    // the second session's 64x48.
+    let (base, gates) = gated_image_server(vec![png(1600, 1200), png(64, 48)]);
+    let [old, new]: [Gated; 2] = gates.try_into().ok().unwrap();
+    let key = MediaKey::External(format!("{base}/pic.png"));
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    old.arrived.await.unwrap();
+    tx.send(Intent::Logout).unwrap();
+    let v = until_view(&mut rx, |v| !logged_in(v)).await;
+    assert!(v.media.is_empty());
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    new.arrived.await.unwrap();
+    // The old session's result arrives while this one is loading...
+    old.release.send(()).unwrap();
+    old.consumed.await.unwrap();
+    // ...and only then this session's.
+    new.release.send(()).unwrap();
+    let (out, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if ready_size(v, &key).is_some()),
+    )
+    .await;
+    let Output::View(v) = out else { unreachable!() };
+    assert_eq!(ready_size(&v, &key), Some((64, 48)));
+    for out in seen {
+        if let Output::View(v) = out {
+            assert!(ready_size(&v, &key).is_none(), "old result taken");
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_media_through_engine() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/ext/pic.png"))
+        .respond_with(png_response(1600, 1200))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let key = MediaKey::External(format!("{}/ext/pic.png", h.server.uri()));
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    let v = until_view(&mut rx, |v| ready_size(v, &key).is_some()).await;
+    assert_eq!(ready_size(&v, &key), Some((800, 600)));
+    // External fetches never carry the session token.
+    let reqs = h.server.received_requests().await.unwrap();
+    let fetch = reqs
+        .iter()
+        .find(|r| r.url.path() == "/ext/pic.png")
+        .unwrap();
+    assert!(!fetch.headers.contains_key("authorization"));
+}
+
+#[tokio::test]
+async fn logout_frees_fetch_slots_for_next_session() {
+    let quiet = || WsScript::frames(vec![hello()], false);
+    let h = Harness::new(vec![quiet(), quiet()]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/logout"))
+        .respond_with(ok_json(json!({"status": "OK"})))
+        .mount(&h.server)
+        .await;
+    // Four downloads that outlast the test's timeout fill every fetch slot.
+    let slow: Vec<MediaKey> = (0..4).map(|i| file_key(&format!("slow{i}"))).collect();
+    Mock::given(method("GET"))
+        .and(|r: &Request| r.url.path().starts_with("/api/v4/files/slow"))
+        .respond_with(png_response(4, 4).set_delay(Duration::from_secs(30)))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/fast/preview"))
+        .respond_with(png_response(4, 4))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(slow)).unwrap();
+    wait_requests(&h.server, 4, |r| {
+        r.url.path().starts_with("/api/v4/files/slow")
+    })
+    .await;
+    tx.send(Intent::Logout).unwrap();
+    until_view(&mut rx, |v| !logged_in(v)).await;
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    // The old session's stuck downloads do not hold up this one.
+    tx.send(Intent::LoadMedia(vec![file_key("fast")])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("fast")).is_some()).await;
+}
+
+#[tokio::test]
+async fn hello_clears_failed_media() {
+    let (close_first, wait_close) = gate();
+    let (hello_second, wait_hello) = gate();
+    let h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), wait_close, Step::Close]),
+        WsScript::Accept(vec![wait_hello, Step::Text(hello())]),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f404/preview"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f404")])).unwrap();
+    until_view(&mut rx, |v| {
+        media_of(v, &file_key("f404")) == Some(&MediaState::Failed)
+    })
+    .await;
+    close_first.send(()).unwrap();
+    let v = until_view(&mut rx, reconnecting).await;
+    // Still failed while offline.
+    assert_eq!(media_of(&v, &file_key("f404")), Some(&MediaState::Failed));
+    hello_second.send(()).unwrap();
+    // Back online: forgotten, so the next showing asks for it again.
+    until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected && media_of(v, &file_key("f404")).is_none()
+    })
+    .await;
+}
+
+/// Moves the paused clock on by 30 s and lets the engine catch up.
+async fn advance_30s() {
+    tokio::time::advance(Duration::from_secs(30)).await;
+    // Deterministic on the current-thread runtime: each yield runs the
+    // engine task until it waits again.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn engine_sweeps_on_interval() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .respond_with(png_response(8, 8))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let mut config = h.config();
+    // Nothing reaches the network while the clock is paused: with pending
+    // I/O a paused clock jumps ahead on its own.
+    let day = Duration::from_secs(86_400);
+    config.presence_interval = day;
+    config.ws.ping_interval = day;
+    config.ws.idle_timeout = day;
+    let (tx, mut rx) = h.start_with(config);
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let key = file_key("f1");
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &key).is_some()).await;
+    tokio::time::pause();
+    // On screen: the app re-sends it every 30 s, so 20 minutes on it is
+    // still there (`stale_after` is 15 min with this little ingest).
+    for _ in 0..40 {
+        advance_30s().await;
+        tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    }
+    advance_30s().await;
+    while let Ok(out) = rx.try_recv() {
+        if let Output::View(v) = out {
+            assert!(ready_size(&v, &key).is_some(), "evicted while in use");
+        }
+    }
+    // Off screen: a sweep evicts it once it has been unused for 15 min.
+    for _ in 0..32 {
+        advance_30s().await;
+    }
+    until_view(&mut rx, |v| logged_in(v) && media_of(v, &key).is_none()).await;
+}
+
+#[tokio::test]
+async fn open_channel_by_name_opens_member_channel() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+    tx.send(Intent::OpenChannelByName("town square".into()))
+        .unwrap();
+    until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+    // Through the same path as `OpenChannel`: marked viewed on the server.
+    wait_requests(&h.server, 1, view_of("c_town")).await;
+}
+
+#[tokio::test]
+async fn open_channel_by_name_unknown_is_noop() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    // Matched by name, not by id or display name.
+    for name in ["nope", "c_aaa", "Town Square"] {
+        tx.send(Intent::OpenChannelByName(name.into())).unwrap();
+    }
+    // A marker: everything before it has been handled.
+    tx.send(Intent::OpenChannel("c_town".into())).unwrap();
+    let (_, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if v.open_channel.as_deref() == Some("c_town")),
+    )
+    .await;
+    for out in seen {
+        if let Output::View(v) = out {
+            assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+            assert_eq!(v.error, None);
+        }
+    }
 }

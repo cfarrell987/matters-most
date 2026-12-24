@@ -117,3 +117,42 @@ fn channel_has_unread_counters() {
     assert_eq!(c.last_root_post_at, 77);
     assert_eq!(c.delete_at, 0);
 }
+
+#[test]
+fn rich_post_fixture_decodes_metadata() {
+    let p: Post = serde_json::from_str(&fixture("post_rich.json")).unwrap();
+    assert_eq!(p.file_ids.len(), 1);
+    assert_eq!(p.metadata.files.len(), 1);
+    let f = &p.metadata.files[0];
+    assert_eq!(f.name, "red.png");
+    assert_eq!((f.width, f.height), (64, 48));
+    assert_eq!(f.mime_type, "image/png");
+    assert!(f.has_preview_image);
+    assert_eq!(p.metadata.emojis.len(), 1);
+    assert_eq!(p.metadata.emojis[0].name, "redsq");
+    assert_eq!(p.metadata.embeds[0].kind, "message_attachment");
+    assert_eq!(p.props["attachments"][0]["title"], "Title");
+}
+
+#[test]
+fn image_link_fixture_has_dims() {
+    let p: Post = serde_json::from_str(&fixture("post_image_link.json")).unwrap();
+    let url = &p.metadata.embeds[0].url;
+    assert_eq!(p.metadata.images[url].width, 800);
+    assert_eq!(p.metadata.images[url].height, 600);
+    assert_eq!(p.metadata.images[url].format, "png");
+    assert_eq!(p.metadata.embeds[0].kind, "image");
+}
+
+#[test]
+fn system_post_fixture_kind() {
+    let p: Post = serde_json::from_str(&fixture("post_system_header.json")).unwrap();
+    assert_eq!(p.kind, "system_header_change");
+}
+
+#[test]
+fn post_list_fixture_still_decodes() {
+    let l: PostList = serde_json::from_str(&fixture("post_list.json")).unwrap();
+    assert_eq!(l.posts["p1"].metadata, PostMetadata::default());
+    assert!(l.posts["p2"].file_ids.is_empty());
+}

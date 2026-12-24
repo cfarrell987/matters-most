@@ -39,7 +39,8 @@ Search; file upload and download beyond inline image preview; multiple servers; 
 ## Anti-goals
 
 - **No web view of any kind** (no Electron, Tauri, WebView2, WKWebView). If it embeds a browser engine, it has failed, however well it works.
-- **Not slow and not heavy.** Idle memory should stay well below the official app (target: under ~150 MB with a busy team loaded; measure, don't guess). Channel switching and scrolling must feel instant (target: switching to a cached channel renders in a single frame-ish, < 50 ms).
+- **Not slow and not heavy.** Memory and CPU are judged against a measured baseline: the official desktop app (same version as the owner's, built from source with its own data directory so the owner's install is untouched), driven through the same scenarios against the same test server. There is no hard memory cap; every scenario should use as little as is reasonably possible and a fraction of the baseline. Channel switching and scrolling must feel instant (target: switching to a cached channel renders in a single frame-ish, < 50 ms). *(Revised 2026-12-24: replaces the earlier ~150 MB target.)*
+- **Not less capable than the official app where both render the same thing.** Feature parity wins over a memory saving: an image the official app shows (including very large ones) must load here too, decoded as frugally as possible rather than refused.
 - No running webapp plugins. Plugin UI (Calls, Boards, Playbooks, etc.) is out of scope permanently, because those plugins inject JavaScript into the webapp.
 
 ## Constraints
@@ -95,7 +96,8 @@ mm-desktop (iced)  --intents-->  mm-core  --REST/WS-->  mm-api  -->  Mattermost 
 
 - Exact crate versions and the iced version (use the latest stable release).
 - Markdown parsing approach (e.g. `pulldown-cmark` plus Mattermost extensions) and syntax highlighting crate (e.g. `syntect`).
-- Image decoding and caching strategy (memory-bounded).
+- Image decoding strategy (frugal, but large images must load: see the parity anti-goal).
+- Media caching: new media stays cached; media not shown for a while becomes stale and is evicted, freeing memory (and, once the disk cache exists, disk). The staleness window is the builder's call, informed by throughput. *(Added 2026-12-24.)*
 - How to virtualise the message list in iced.
 - Visual design: clean and dense, light and dark themes following the OS, no Mattermost branding.
 - Packaging (AppImage/Flatpak, MSI, `.app`/DMG) — later milestone, not v1.

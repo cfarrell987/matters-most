@@ -18,3 +18,5 @@ tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 wiremock.workspace = true
+# Multipart is only needed to upload files and emoji in the live tests.
+reqwest = { workspace = true, features = ["multipart"] }

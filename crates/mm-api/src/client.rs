@@ -35,10 +35,16 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
+pub(crate) const USER_AGENT: &str = concat!("matters-most/", env!("CARGO_PKG_VERSION"));
+
 /// Bounds establishing a TCP + TLS connection for a REST call.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bounds a whole REST call, including reading the body.
+/// Bounds a whole REST call, including reading the body. Media downloads
+/// raise it per request to `MEDIA_TOTAL_TIMEOUT`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for any single read. No tighter than `REQUEST_TIMEOUT` for
+/// JSON calls; it bounds a stalled media download.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Client {
@@ -56,8 +62,9 @@ impl Client {
             .join("api/v4/")
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
         let http = reqwest::Client::builder()
-            .user_agent(concat!("matters-most/", env!("CARGO_PKG_VERSION")))
+            .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| ApiError::Network(e.to_string()))?;
@@ -126,6 +133,17 @@ impl Client {
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let request = self.http.get(self.endpoint(path)?);
         Self::decode(self.send(request).await?).await
+    }
+
+    /// Authenticated GET returning the raw body, capped at `MAX_MEDIA_BYTES`.
+    /// Media gets the longer total timeout; the read timeout still catches
+    /// a stall.
+    pub(crate) async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let request = self
+            .http
+            .get(self.endpoint(path)?)
+            .timeout(crate::media::MEDIA_TOTAL_TIMEOUT);
+        crate::media::read_capped(self.send(request).await?).await
     }
 
     pub(crate) async fn get_with_query<T: DeserializeOwned>(
