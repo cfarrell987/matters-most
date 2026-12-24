@@ -517,3 +517,38 @@ fn totals_only_response_sets_totals_of_the_same_team() {
     s.apply_inbox_totals("t2", 9, 9);
     assert_eq!(s.inbox.as_ref().unwrap().total_unread_threads, 3);
 }
+
+#[test]
+fn thread_membership_updates_info_without_joining_the_inbox() {
+    let mut s = Store::default();
+    s.apply_inbox_page("t1", UserThreadList::default(), true);
+    s.apply_thread_membership(&user_thread("a", 100));
+    let info = &s.threads["a"];
+    assert_eq!(info.following, Some(true));
+    assert_eq!((info.reply_count, info.unread_replies), (2, 1));
+    assert_eq!(ids(&info.participants), ["cat", "bob"]);
+    assert!(s.inbox.as_ref().unwrap().order.is_empty());
+    assert_eq!(s.inbox.as_ref().unwrap().total_unread_threads, 0);
+    // An explicit `is_following` wins.
+    let mut unfollowed = user_thread("b", 100);
+    unfollowed.post.is_following = Some(false);
+    s.apply_thread_membership(&unfollowed);
+    assert_eq!(s.threads["b"].following, Some(false));
+    // A thread the inbox lists is updated as an inbox item.
+    s.apply_user_thread(&user_thread("c", 100));
+    s.apply_thread_membership(&user_thread("c", 300));
+    assert_eq!(s.threads["c"].last_reply_at, 300);
+    assert_eq!(ids(&s.inbox.as_ref().unwrap().order), ["c"]);
+    // Without an inbox (Inline mode) nothing is created.
+    let mut s = Store::default();
+    s.apply_thread_membership(&user_thread("a", 100));
+    assert!(s.inbox.is_none());
+    assert_eq!(s.threads["a"].following, Some(true));
+}
+
+#[test]
+fn no_membership_means_not_following() {
+    let mut s = Store::default();
+    s.mark_not_following("a");
+    assert_eq!(s.threads["a"].following, Some(false));
+}

@@ -136,25 +136,55 @@ impl Store {
             self.remove_thread(&thread.id);
             return;
         }
-        self.remember_users(&thread.participants);
         if !thread.post.id.is_empty() {
             self.store_post(thread.post.clone());
         }
         let was = self.unread_of(&thread.id);
+        self.take_thread_record(thread);
+        let was_listed = self.place_in_inbox(&thread.id);
+        let was = if was_listed { was } else { (false, 0) };
+        self.adjust_inbox_totals(was, self.unread_of(&thread.id));
+    }
+
+    /// The user's record of one thread, fetched when the pane opens without
+    /// a follow state. A thread the inbox lists is applied as an inbox item;
+    /// any other only updates what is known about it, so it never joins the
+    /// inbox (nor creates one in Inline mode).
+    pub fn apply_thread_membership(&mut self, thread: &UserThread) {
+        let listed = self
+            .inbox
+            .as_ref()
+            .is_some_and(|i| i.order.contains(&thread.id));
+        if listed {
+            self.apply_user_thread(thread);
+        } else if thread.delete_at == 0 && thread.post.delete_at == 0 {
+            self.take_thread_record(thread);
+        }
+    }
+
+    /// The server has no record of the user in this thread: not following.
+    pub fn mark_not_following(&mut self, root_id: &str) {
+        self.threads
+            .entry(root_id.to_string())
+            .or_default()
+            .following = Some(false);
+    }
+
+    /// Counts, participants and follow state from a user thread record.
+    fn take_thread_record(&mut self, thread: &UserThread) {
+        self.remember_users(&thread.participants);
         let info = self.threads.entry(thread.id.clone()).or_default();
         info.reply_count = thread.reply_count;
         info.last_reply_at = thread.last_reply_at;
         info.last_viewed_at = thread.last_viewed_at;
         info.unread_replies = thread.unread_replies;
         info.unread_mentions = thread.unread_mentions;
-        // The inbox and its events cover followed threads only.
+        // The inbox and its events cover followed threads only; a record
+        // without `is_following` means the user follows it.
         info.following = thread.post.is_following.or(Some(true));
         if !thread.participants.is_empty() {
             info.participants = participant_ids(&thread.participants);
         }
-        let was_listed = self.place_in_inbox(&thread.id);
-        let was = if was_listed { was } else { (false, 0) };
-        self.adjust_inbox_totals(was, self.unread_of(&thread.id));
     }
 
     /// One page of the inbox. A first page, or one for another team, starts

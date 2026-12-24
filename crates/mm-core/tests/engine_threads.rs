@@ -874,3 +874,49 @@ async fn late_collapsed_threads_setting_on_hello_reloads_in_its_mode() {
     let requests = h.server.received_requests().await.unwrap();
     assert_eq!(last_page_flag(&requests), Some(true));
 }
+
+/// A thread opened in Inline mode, from a root without `is_following`.
+async fn open_unknown_follow_state(record: ResponseTemplate) -> Option<bool> {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let root = post("r1", "u_alice", 100, "root");
+    mount_thread(&h.server, &root, &[reply("x1", "r1", "u_bob", 150)]).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{THREADS_PATH}/r1")))
+        .respond_with(record)
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = sign_in(&h).await;
+
+    tx.send(Intent::OpenThread("r1".into())).unwrap();
+    let v = until_view(&mut rx, |v| {
+        pane_loaded(v, "r1", 1) && v.thread_pane.as_ref().unwrap().following.is_some()
+    })
+    .await;
+    let following = v.thread_pane.as_ref().unwrap().following;
+    // Asked once (the mock expects one call, checked when it drops).
+    settle(&tx, &mut rx).await;
+    // Inline mode: the inbox never shows up.
+    assert_eq!(v.reply_mode, ReplyMode::Inline);
+    assert!(v.threads_entry.is_none());
+    following
+}
+
+#[tokio::test]
+async fn open_thread_fetches_unknown_follow_state() {
+    let root = post("r1", "u_alice", 100, "root");
+    let following = open_unknown_follow_state(ok_json(inbox_item(&root, 1, 0))).await;
+    assert_eq!(following, Some(true));
+}
+
+#[tokio::test]
+async fn open_thread_without_membership_is_not_following() {
+    let missing = ResponseTemplate::new(404).set_body_json(json!({
+        "id": "app.thread.get_thread_for_user.app_error",
+        "message": "not found",
+        "status_code": 404
+    }));
+    assert_eq!(open_unknown_follow_state(missing).await, Some(false));
+}

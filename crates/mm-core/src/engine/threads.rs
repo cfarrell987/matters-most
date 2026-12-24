@@ -43,6 +43,7 @@ impl Engine {
             let list = client.post_thread(&root_id).await?;
             self.store.merge_thread(&root_id, list);
             self.emit();
+            self.fetch_follow_state(&client, &root_id).await?;
             self.fetch_missing_users(&client).await?;
             self.read_open_thread(&client).await.map(|_| ())
         }
@@ -327,6 +328,37 @@ impl Engine {
         }
     }
 
+    /// The pane's Follow button needs a follow state, which a bare thread
+    /// fetch doesn't carry (Inline mode, or a root fetched unextended). It
+    /// is asked for when unknown: a record means following unless it says
+    /// otherwise, a 404 (no record) means not following. Other failures
+    /// only log (no banner; a 401 still signs out); the button then offers
+    /// Follow.
+    async fn fetch_follow_state(&mut self, client: &Client, root_id: &str) -> Result<(), ApiError> {
+        if self
+            .store
+            .threads
+            .get(root_id)
+            .is_some_and(|i| i.following.is_some())
+        {
+            return Ok(());
+        }
+        let (Some(me), Some(team)) = (self.me_id(), self.thread_team(root_id)) else {
+            return Ok(());
+        };
+        match client.user_thread(&me, &team, root_id).await {
+            Ok(thread) => self.store.apply_thread_membership(&thread),
+            Err(ApiError::Http { status: 404, .. }) => self.store.mark_not_following(root_id),
+            Err(error @ ApiError::Unauthorized) => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "thread follow state not fetched");
+                return Ok(());
+            }
+        }
+        self.emit();
+        Ok(())
+    }
+
     /// The Follow/Unfollow button: the only way this app changes it.
     pub(super) async fn follow_thread(&mut self, root_id: String, follow: bool) {
         let (Some(client), Some(me)) = (self.client.clone(), self.me_id()) else {
@@ -429,7 +461,7 @@ impl Engine {
             Ok(list) => {
                 self.store.merge_thread(&root_id, list);
                 self.emit();
-                Ok(())
+                self.fetch_follow_state(client, &root_id).await
             }
             Err(error @ ApiError::Http { .. }) => {
                 tracing::warn!(%error, "open thread refetch refused");

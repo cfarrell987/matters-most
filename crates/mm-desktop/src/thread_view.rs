@@ -69,6 +69,15 @@ pub fn thread_target(post: &PostItem) -> &str {
     }
 }
 
+/// The header button's label and the follow state a click asks for. An
+/// unknown state (not fetched yet, or refused) offers a neutral Follow.
+pub fn follow_button(following: Option<bool>) -> (&'static str, bool) {
+    match following {
+        Some(true) => ("Unfollow", false),
+        Some(false) | None => ("Follow", true),
+    }
+}
+
 /// The caption under the reply-mode toggle.
 pub fn mode_caption(scope: ModeScope) -> &'static str {
     match scope {
@@ -92,12 +101,11 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
     let Screen {
         vm, images, theme, ..
     } = *screen;
-    let follow = pane.following.map(|following| {
-        button(text(if following { "Unfollow" } else { "Follow" }).size(13))
-            .padding([2, 8])
-            .style(button::secondary)
-            .on_press(Message::ToggleFollow(pane.root_id.clone(), !following))
-    });
+    let (label, follow) = follow_button(pane.following);
+    let follow = button(text(label).size(13))
+        .padding([2, 8])
+        .style(button::secondary)
+        .on_press(Message::ToggleFollow(pane.root_id.clone(), follow));
     let close = button(text("×").size(18))
         .padding([0, 8])
         .style(button::text)
@@ -108,7 +116,7 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
     ];
     let header = container(
         row![title, Space::new().width(Fill)]
-            .extend(follow.map(Element::from))
+            .push(follow)
             .push(close)
             .spacing(8)
             .align_y(Center),
@@ -207,6 +215,13 @@ mod tests {
             ..root.clone()
         };
         assert_eq!(thread_target(&reply), "r");
+    }
+
+    #[test]
+    fn follow_button_offers_follow_when_state_unknown() {
+        assert_eq!(follow_button(Some(true)), ("Unfollow", false));
+        assert_eq!(follow_button(Some(false)), ("Follow", true));
+        assert_eq!(follow_button(None), ("Follow", true));
     }
 
     #[test]
