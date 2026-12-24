@@ -1,0 +1,1 @@
+{"id":"u1","username":"alice","first_name":"Alice","last_name":"Liddell","email":"a@example.com","props":{"k":"v"},"timezone":{"automaticTimezone":"UTC"},"notify_props":{"email":"true"},"roles":"system_user"}

@@ -1,0 +1,9 @@
+[package]
+name = "mm-desktop"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+mm-api.workspace = true
+mm-core.workspace = true
