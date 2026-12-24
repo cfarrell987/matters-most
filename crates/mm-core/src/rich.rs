@@ -66,6 +66,8 @@ pub struct RichPost {
     pub images: Vec<ImageRef>,
     pub attachments: Vec<Attachment>,
     pub files: Vec<FileItem>,
+    /// Every key the post can show, from `media_keys`; computed once here.
+    pub media: Vec<MediaKey>,
 }
 
 static NULL: Value = Value::Null;
@@ -82,6 +84,7 @@ pub fn rich_post(post: &Post) -> RichPost {
             images: Vec::new(),
             attachments: Vec::new(),
             files: Vec::new(),
+            media: Vec::new(),
         };
     }
     let ctx = ParseContext {
@@ -137,18 +140,26 @@ pub fn rich_post(post: &Post) -> RichPost {
         })
         .unwrap_or_default();
 
-    RichPost {
+    let mut rich = RichPost {
         blocks,
         jumbo,
         images,
         attachments,
         files: post.metadata.files.iter().map(file_item).collect(),
-    }
+        media: Vec::new(),
+    };
+    rich.media = media_keys(&rich);
+    rich
 }
 
 fn file_item(f: &FileInfo) -> FileItem {
     let ext = f.extension.to_ascii_lowercase();
-    let is_image = f.mime_type.starts_with("image/") && ext != "svg" && ext != "psd" && f.width > 0;
+    // The server renders a preview only when it says so.
+    let is_image = f.has_preview_image
+        && f.mime_type.starts_with("image/")
+        && ext != "svg"
+        && ext != "psd"
+        && f.width > 0;
     FileItem {
         name: f.name.clone(),
         size: f.size,
@@ -273,7 +284,8 @@ fn collect_emoji(blocks: &[Block], out: &mut Vec<MediaKey>) {
     }
 }
 
-/// Every media key the post can show, without duplicates.
+/// Every media key the post can show, without duplicates. Thumbnails are
+/// not rendered, so they are not listed.
 pub fn media_keys(post: &RichPost) -> Vec<MediaKey> {
     let mut keys: Vec<MediaKey> = post.images.iter().map(|i| i.key.clone()).collect();
     keys.extend(
@@ -283,7 +295,7 @@ pub fn media_keys(post: &RichPost) -> Vec<MediaKey> {
             .map(|i| i.key.clone()),
     );
     for a in &post.attachments {
-        keys.extend(a.image.iter().chain(a.thumb.iter()).map(|i| i.key.clone()));
+        keys.extend(a.image.iter().map(|i| i.key.clone()));
         collect_emoji(&a.pretext, &mut keys);
         collect_emoji(&a.text, &mut keys);
         for f in &a.fields {

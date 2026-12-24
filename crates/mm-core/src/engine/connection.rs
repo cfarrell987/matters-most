@@ -124,6 +124,8 @@ impl Engine {
         self.drops_before_hello = 0;
         self.error = None;
         self.presence_at = Some(Instant::now() + self.config.presence_interval);
+        // Images that failed while offline get another try when next shown.
+        self.media.cache.clear_failed();
         self.set_conn(ConnState::Connected);
         // A load that finished moments ago already holds fresh state.
         let fresh = self

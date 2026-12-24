@@ -12,8 +12,9 @@ use crate::rich::MediaKey;
 
 /// Largest width or height a decoder may report.
 const MAX_SIDE: u32 = 16_384;
-/// Most bytes a decoder may allocate.
-const MAX_ALLOC: u64 = 256 * 1024 * 1024;
+/// Most bytes a decoder may allocate: about a 4096 x 4096 RGBA picture.
+/// With one decode at a time this bounds decode memory.
+pub const MAX_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// A decoded image as straight RGBA, already downscaled to display size.
 #[derive(Clone)]
@@ -260,14 +261,26 @@ mod tests {
 
     #[test]
     fn decode_rejects_oversized_dimensions() {
-        // A 1x1 PNG whose header is rewritten to claim 20,000 x 20,000.
+        let err = decode(&png_claiming(20_000, 20_000), 800, 600).unwrap_err();
+        assert!(err.to_lowercase().contains("limit"), "{err}");
+    }
+
+    /// A 1x1 PNG whose header claims `w` x `h` (and RGBA).
+    fn png_claiming(w: u32, h: u32) -> Vec<u8> {
         let mut bytes = png(1, 1);
         // Signature (8), IHDR length (4), "IHDR" (4), then width and height.
-        bytes[16..20].copy_from_slice(&20_000u32.to_be_bytes());
-        bytes[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        bytes[16..20].copy_from_slice(&w.to_be_bytes());
+        bytes[20..24].copy_from_slice(&h.to_be_bytes());
         let crc = crc32(&bytes[12..29]);
         bytes[29..33].copy_from_slice(&crc.to_be_bytes());
-        let err = decode(&bytes, 800, 600).unwrap_err();
+        bytes
+    }
+
+    #[test]
+    fn decode_rejects_over_alloc_limit() {
+        // Within the side limit, but 5000 x 5000 RGBA is 100 MB.
+        const _: () = assert!(5000 * 5000 * 4 > MAX_ALLOC);
+        let err = decode(&png_claiming(5000, 5000), 800, 600).unwrap_err();
         assert!(err.to_lowercase().contains("limit"), "{err}");
     }
 
@@ -311,6 +324,22 @@ mod tests {
         assert!(matches!(snap[&file("f")], MediaState::Ready(_)));
         // An evicted key can be wanted again.
         assert_eq!(cache.wanted(&[file("b")]), [file("b")]);
+    }
+
+    #[test]
+    fn rewanting_ready_key_refreshes_recency() {
+        // Room for two 10x10 images; `a` and `b` loaded in that order.
+        let mut cache = MediaCache::new(800);
+        cache.wanted(&[file("a"), file("b"), file("c")]);
+        cache.finish(file("a"), Ok(image(10, 10)));
+        cache.finish(file("b"), Ok(image(10, 10)));
+        // The post with `a` is shown again: wanted, not refetched...
+        assert!(cache.wanted(&[file("a")]).is_empty());
+        // ...but now the most recent, so `b` goes first (true LRU, not FIFO).
+        cache.finish(file("c"), Ok(image(10, 10)));
+        let snap = cache.snapshot();
+        assert!(matches!(snap[&file("a")], MediaState::Ready(_)), "{snap:?}");
+        assert!(!snap.contains_key(&file("b")), "{snap:?}");
     }
 
     #[test]

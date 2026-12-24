@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use iced::theme::{Base, Mode};
 use iced::{Element, Size, Task, Theme};
-use mm_core::{ConnState, Intent, MediaKey, Output, SessionState, ViewModel};
+use mm_core::{ConnState, Intent, MediaKey, MediaState, Output, SessionState, ViewModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::login::{self, LoginForm};
@@ -35,8 +35,6 @@ pub struct App {
     visible: HashSet<String>,
     /// Last measured height of each post that has been on screen.
     heights: HashMap<String, f32>,
-    /// Posts whose media was already requested; cleared with the channel.
-    media_requested: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -139,7 +137,6 @@ impl App {
             theme: Theme::default(Mode::None),
             visible: HashSet::new(),
             heights: HashMap::new(),
-            media_requested: HashSet::new(),
         }
     }
 
@@ -203,17 +200,24 @@ impl App {
             Message::SystemTheme(mode) => self.theme = Theme::default(mode),
             Message::PostShown(id, size) => {
                 self.heights.insert(id.clone(), size.height);
-                if self.media_requested.insert(id.clone()) {
-                    let media: Vec<MediaKey> = self
-                        .view
-                        .posts
-                        .iter()
-                        .find(|p| p.id == id)
-                        .map(|p| p.media.clone())
-                        .unwrap_or_default();
-                    if !media.is_empty() {
-                        self.send(Intent::LoadMedia(media));
-                    }
+                // Every showing: absent keys (never loaded, or evicted) are
+                // fetched, `Ready` ones are marked as used so the cache
+                // evicts least-recently shown first. Loading and Failed keys
+                // need nothing.
+                let media: Vec<MediaKey> = self
+                    .view
+                    .posts
+                    .iter()
+                    .find(|p| p.id == id)
+                    .into_iter()
+                    .flat_map(|p| &p.body.media)
+                    .filter(|k| {
+                        matches!(self.view.media.get(*k), None | Some(MediaState::Ready(_)))
+                    })
+                    .cloned()
+                    .collect();
+                if !media.is_empty() {
+                    self.send(Intent::LoadMedia(media));
                 }
                 self.visible.insert(id);
             }
@@ -269,7 +273,6 @@ impl App {
             self.send_error = None;
             self.visible.clear();
             self.heights.clear();
-            self.media_requested.clear();
         }
     }
 
@@ -736,32 +739,80 @@ mod tests {
         let _ = app.update(Message::Engine(Output::View(Arc::new(other))));
         assert!(app.visible.is_empty());
         assert!(app.heights.is_empty());
-        assert!(app.media_requested.is_empty());
     }
 
-    #[test]
-    fn post_shown_requests_media_once() {
-        let key = MediaKey::External("https://e.com/i.png".into());
-        let view = ViewModel {
+    /// A view whose post `p1` shows `keys`, with the cache holding `media`.
+    fn view_with_media(keys: &[MediaKey], media: Vec<(MediaKey, MediaState)>) -> ViewModel {
+        let mut body = mm_core::rich_post(&Default::default());
+        body.media = keys.to_vec();
+        ViewModel {
             posts: vec![PostItem {
                 id: "p1".into(),
                 author: "a".into(),
                 create_at: 0,
-                body: Arc::new(mm_core::rich_post(&Default::default())),
+                body: Arc::new(body),
                 continuation: false,
                 is_system: false,
-                media: vec![key.clone()],
             }],
+            media: Arc::new(media.into_iter().collect()),
             ..logged_in_view()
-        };
-        let (mut app, mut rx) = app_with(view);
+        }
+    }
+
+    fn ext(name: &str) -> MediaKey {
+        MediaKey::External(format!("https://e.com/{name}.png"))
+    }
+
+    fn ready() -> MediaState {
+        MediaState::Ready(mm_core::Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0u8; 4].into(),
+        })
+    }
+
+    #[test]
+    fn post_shown_rerequests_evicted_media() {
+        let key = ext("i");
+        let (mut app, mut rx) = app_with(view_with_media(std::slice::from_ref(&key), vec![]));
         let _ = app.update(shown("p1", 40.0));
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [key.clone()]));
+        // It loaded, then the cache evicted it: the key is absent again.
+        let _ = app.update(Message::Engine(Output::View(Arc::new(view_with_media(
+            std::slice::from_ref(&key),
+            vec![(key.clone(), ready())],
+        )))));
+        let _ = app.update(Message::Engine(Output::View(Arc::new(view_with_media(
+            std::slice::from_ref(&key),
+            vec![],
+        )))));
         let _ = app.update(Message::PostHidden("p1".into()));
         let _ = app.update(shown("p1", 40.0));
-        match rx.try_recv() {
-            Ok(Intent::LoadMedia(keys)) => assert_eq!(keys, [key]),
-            other => panic!("expected LoadMedia, got {other:?}"),
-        }
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [key.clone()]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn post_shown_touches_ready_and_skips_loading_and_failed() {
+        let (a, b, c) = (ext("a"), ext("b"), ext("c"));
+        let keys = [a.clone(), b.clone(), c.clone()];
+        let media = vec![
+            (a.clone(), MediaState::Loading),
+            (b.clone(), MediaState::Failed),
+            (c.clone(), ready()),
+        ];
+        let (mut app, mut rx) = app_with(view_with_media(&keys, media));
+        // Ready keys are re-sent so the engine marks them as used.
+        let _ = app.update(shown("p1", 40.0));
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [c.clone()]));
+        assert!(rx.try_recv().is_err());
+        // Only Loading and Failed keys: nothing is sent.
+        let media = vec![
+            (a.clone(), MediaState::Loading),
+            (b.clone(), MediaState::Failed),
+        ];
+        let (mut app, mut rx) = app_with(view_with_media(&[a, b], media));
+        let _ = app.update(shown("p1", 40.0));
         assert!(rx.try_recv().is_err());
     }
 

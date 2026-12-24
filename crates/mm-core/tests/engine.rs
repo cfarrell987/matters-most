@@ -2007,6 +2007,82 @@ async fn logout_drops_late_media_results() {
 }
 
 #[tokio::test]
+async fn logout_frees_fetch_slots_for_next_session() {
+    let quiet = || WsScript::frames(vec![hello()], false);
+    let h = Harness::new(vec![quiet(), quiet()]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/logout"))
+        .respond_with(ok_json(json!({"status": "OK"})))
+        .mount(&h.server)
+        .await;
+    // Four downloads that outlast the test's timeout fill every fetch slot.
+    let slow: Vec<MediaKey> = (0..4).map(|i| file_key(&format!("slow{i}"))).collect();
+    Mock::given(method("GET"))
+        .and(|r: &Request| r.url.path().starts_with("/api/v4/files/slow"))
+        .respond_with(png_response(4, 4).set_delay(Duration::from_secs(30)))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/fast/preview"))
+        .respond_with(png_response(4, 4))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(slow)).unwrap();
+    wait_requests(&h.server, 4, |r| {
+        r.url.path().starts_with("/api/v4/files/slow")
+    })
+    .await;
+    tx.send(Intent::Logout).unwrap();
+    until_view(&mut rx, |v| !logged_in(v)).await;
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    // The old session's stuck downloads do not hold up this one.
+    tx.send(Intent::LoadMedia(vec![file_key("fast")])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("fast")).is_some()).await;
+}
+
+#[tokio::test]
+async fn hello_clears_failed_media() {
+    let (close_first, wait_close) = gate();
+    let (hello_second, wait_hello) = gate();
+    let h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), wait_close, Step::Close]),
+        WsScript::Accept(vec![wait_hello, Step::Text(hello())]),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f404/preview"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f404")])).unwrap();
+    until_view(&mut rx, |v| {
+        media_of(v, &file_key("f404")) == Some(&MediaState::Failed)
+    })
+    .await;
+    close_first.send(()).unwrap();
+    let v = until_view(&mut rx, reconnecting).await;
+    // Still failed while offline.
+    assert_eq!(media_of(&v, &file_key("f404")), Some(&MediaState::Failed));
+    hello_second.send(()).unwrap();
+    // Back online: forgotten, so the next showing asks for it again.
+    until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected && media_of(v, &file_key("f404")).is_none()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn open_channel_by_name_opens_member_channel() {
     let h = Harness::quiet().await;
     mount_login_ok(&h.server).await;

@@ -112,7 +112,7 @@ localhost still works while it is off the bridge network).
 | System header change is a grey line | PASS | |
 | Consecutive posts by one user within 5 min are grouped | PASS | One author header over the seeded run |
 | 1,000-post channel (`scripts/seed-posts.sh scroll-test 1000`): scroll to the top and back, drag the scrollbar | PASS | All pages loaded, no blank spacers after a scrollbar drag to mid-list; 3 s total CPU for the whole session |
-| Light/dark: code legible | PASS (after fix 47593f0) | Initially string tokens were dark green on the dark code background; now contrast-checked (≥ 3.0) in both themes |
+| Light/dark: code legible | PASS (after fix 47593f0) | Initially string tokens were dark green on the dark code background; now mixed toward the text colour until contrast ≥ 4.5 (3.5 for comments) in both themes; the unit test asserts ≥ 3.0 |
 | Post edited via the API re-renders live | PASS | "edited live :tada:" appeared within ~2 s |
 | Sidebar carry-overs: long label cut, pill intact; team badge clear of initials | PASS (after fix 47593f0) | Initially the DM pill was crushed by a 21-char label and the team badge covered "TE"; rechecked with a 2-digit badge |
 

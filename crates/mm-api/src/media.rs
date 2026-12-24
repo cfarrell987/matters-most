@@ -55,7 +55,7 @@ impl ExternalFetcher {
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .redirect(Policy::custom(|attempt| {
-                if attempt.previous().len() >= MAX_REDIRECTS {
+                if attempt.previous().len() > MAX_REDIRECTS {
                     attempt.error("too many redirects")
                 } else if matches!(attempt.url().scheme(), "http" | "https") {
                     attempt.follow()

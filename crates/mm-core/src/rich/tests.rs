@@ -143,7 +143,7 @@ fn file(id: &str, ext: &str, mime: &str, w: u32) -> FileInfo {
         size: 10,
         width: w,
         height: w,
-        ..Default::default()
+        has_preview_image: true,
     }
 }
 
@@ -156,10 +156,15 @@ fn svg_file_is_placeholder_only() {
         file("c", "png", "image/png", 0),
         file("d", "txt", "text/plain", 0),
         file("e", "png", "image/png", 5),
+        // The server made no preview for it.
+        FileInfo {
+            has_preview_image: false,
+            ..file("g", "png", "image/png", 5)
+        },
     ];
     let rich = rich_post(&post);
     let has_image: Vec<bool> = rich.files.iter().map(|f| f.image.is_some()).collect();
-    assert_eq!(has_image, [false, false, false, false, true]);
+    assert_eq!(has_image, [false, false, false, false, true, false]);
 }
 
 #[test]
@@ -184,14 +189,17 @@ fn media_keys_lists_all() {
         },
     ];
     post.metadata.files = vec![file("f1", "png", "image/png", 4)];
-    let keys = media_keys(&rich_post(&post));
+    let rich = rich_post(&post);
+    // Computed once at ingest.
+    assert_eq!(rich.media, media_keys(&rich));
+    // The thumbnail is kept but never rendered, so never fetched.
+    assert!(rich.attachments[0].thumb.is_some());
     assert_eq!(
-        keys,
+        rich.media,
         [
             MediaKey::External("https://e.com/i.png".into()),
             MediaKey::FilePreview("f1".into()),
             MediaKey::External("https://e.com/a.png".into()),
-            MediaKey::External("https://e.com/t.png".into()),
             MediaKey::Emoji("e1".into()),
             MediaKey::Emoji("e2".into()),
         ]

@@ -386,6 +386,7 @@ impl Engine {
         self.reconnect_attempt = 0;
         self.catch_up_attempt = 0;
         self.catch_up_since = None;
+        self.loaded_at = None;
         self.error = None;
         self.conn = ConnState::Offline;
         self.hello_seen = false;

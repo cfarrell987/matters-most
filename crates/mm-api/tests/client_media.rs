@@ -126,3 +126,33 @@ async fn external_fetch_follows_one_redirect() {
     let bytes = fetcher.fetch(&format!("{}/a", server.uri())).await.unwrap();
     assert_eq!(bytes, vec![5, 5]);
 }
+
+/// Serves `/r0` → `/r1` → … → `/r{hops}`, the last answering 200.
+async fn redirect_chain(hops: usize) -> MockServer {
+    let server = MockServer::start().await;
+    for i in 0..hops {
+        Mock::given(method("GET"))
+            .and(path(format!("/r{i}")))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", format!("/r{}", i + 1)),
+            )
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/r{hops}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8]))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn external_fetch_follows_at_most_five_redirects() {
+    let fetcher = ExternalFetcher::new().unwrap();
+    let five = redirect_chain(5).await;
+    let bytes = fetcher.fetch(&format!("{}/r0", five.uri())).await.unwrap();
+    assert_eq!(bytes, vec![7]);
+    let six = redirect_chain(6).await;
+    assert!(fetcher.fetch(&format!("{}/r0", six.uri())).await.is_err());
+}
