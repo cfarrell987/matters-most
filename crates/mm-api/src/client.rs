@@ -40,6 +40,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(server: &str) -> Result<Client, ApiError> {
+        crate::ws::ensure_crypto_provider();
         let server = normalize_server_url(server)?;
         let api_base = server
             .join("api/v4/")
@@ -58,6 +59,12 @@ impl Client {
 
     pub fn server_url(&self) -> &Url {
         &self.server
+    }
+
+    /// Opens the event WebSocket; requires a token.
+    pub async fn websocket(&self) -> Result<crate::ws::WsConnection, ApiError> {
+        let token = self.token().ok_or(ApiError::Unauthorized)?;
+        crate::ws::WsConnection::connect(&self.server, token).await
     }
 
     pub fn with_token(mut self, token: String) -> Client {
