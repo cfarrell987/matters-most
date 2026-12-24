@@ -15,6 +15,10 @@ fn normalizes_server_urls() {
             "https://example.com/mattermost/",
         ),
         ("http://localhost:8065", "http://localhost:8065/"),
+        (
+            "https://chat.example.com/?x=1#y",
+            "https://chat.example.com/",
+        ),
     ];
     for (input, want) in cases {
         assert_eq!(
@@ -130,4 +134,20 @@ async fn unparseable_bodies_map_sensibly() {
             message: "bad gateway".into()
         }
     );
+}
+
+#[tokio::test]
+async fn login_missing_token_header_is_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/login"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"id": "u1", "username": "alice"})),
+        )
+        .mount(&server)
+        .await;
+    let mut client = Client::new(&server.uri()).unwrap().with_token("old".into());
+    let err = client.login("alice", "pw", None).await.unwrap_err();
+    assert!(matches!(err, ApiError::Decode(_)), "{err:?}");
+    assert_eq!(client.token(), Some("old"));
 }

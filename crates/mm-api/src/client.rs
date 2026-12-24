@@ -21,6 +21,8 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(ApiError::InvalidUrl(format!("unsupported url: {trimmed}")));
     }
+    url.set_query(None);
+    url.set_fragment(None);
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
         url.set_path(&path);
@@ -95,9 +97,10 @@ impl Client {
             .headers()
             .get("Token")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .ok_or_else(|| ApiError::Decode("missing Token header".into()))?;
         let user = Self::decode(response).await?;
-        self.token = token;
+        self.token = Some(token);
         Ok(user)
     }
 
@@ -174,5 +177,27 @@ impl Client {
             .await
             .map_err(|e| ApiError::Network(e.to_string()))?;
         serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn get_sends_bearer_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v4/ping"))
+            .and(header("Authorization", "Bearer t"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::new(&server.uri()).unwrap().with_token("t".into());
+        let v: serde_json::Value = client.get("ping").await.unwrap();
+        assert_eq!(v["ok"], true);
     }
 }
