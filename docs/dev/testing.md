@@ -99,6 +99,23 @@ localhost still works while it is off the bridge network).
 | Cut the server off (`docker network disconnect`), mention alice in unopened Off-Topic, reconnect: row bold with pill | PASS (after fix 9557159) | Off-Topic bold with 1, team badge 1, "Connected"; DM mentions no longer counted on the team badge (ruling R3) |
 | Revoke alice's sessions while running: login screen, server prefilled | PASS | Expired notice 46 s after the revoke (three drops before Hello, then `users/me` → 401); server field prefilled. Fixes the Plan 1 known gap |
 
+## Plan 3 smoke results
+
+2026-12-24, release build at 47593f0, alice against the 11.4 preview server, driven with xdotool.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| `post_rich.json` post: bold/italic/strike, highlighted Rust, `@alice`, `~Town Square`, 😄, `redsq` image, 64×48 file image, attachment with red bar, field and inert button | PASS | Own mention highlighted; custom emoji inline (the rest of that line wraps below it, known limitation) |
+| Bare image link shows the image inline | PASS | 800×600 PNG shown at 400×300 with transparency. Clicking it to open the browser was not run (it would open a tab in the user's browser); the scheme check is unit-tested |
+| `~town-square` click switches channel | PASS | Opened Town Square |
+| Emoji-only message is jumbo | PASS | `:smile: :tada:` at 32 px |
+| System header change is a grey line | PASS | |
+| Consecutive posts by one user within 5 min are grouped | PASS | One author header over the seeded run |
+| 1,000-post channel (`scripts/seed-posts.sh scroll-test 1000`): scroll to the top and back, drag the scrollbar | PASS | All pages loaded, no blank spacers after a scrollbar drag to mid-list; 3 s total CPU for the whole session |
+| Light/dark: code legible | PASS (after fix 47593f0) | Initially string tokens were dark green on the dark code background; now contrast-checked (≥ 3.0) in both themes |
+| Post edited via the API re-renders live | PASS | "edited live :tada:" appeared within ~2 s |
+| Sidebar carry-overs: long label cut, pill intact; team badge clear of initials | PASS (after fix 47593f0) | Initially the DM pill was crushed by a 21-char label and the team badge covered "TE"; rechecked with a 2-digit badge |
+
 ## RSS baseline
 
 Idle RSS after 2 minutes with town-square open (`ps -o rss= -p <pid>`). Starting
@@ -109,3 +126,4 @@ point for the ~150 MB target, not a gate.
 | 2026-12-24 | release, 24b3d09 + live tests | 82,544 (Off-Topic open, 129 s idle) |
 | 2026-12-24 | release, login screen only | 78,468 |
 | 2026-12-24 | release, b9066ad (Plan 2 sidebar) | 91,238 (Town Square open, 30 s idle; PSS 48.5 MB) |
+| 2026-12-24 | release, 47593f0 (Plan 3 rich messages) | 122,408 (1,000-post Scroll Test fully scrolled, images and code loaded; PSS 80.8 MB) |
