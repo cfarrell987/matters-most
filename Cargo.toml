@@ -26,5 +26,6 @@ wiremock = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false }
 linkify = "0.12"
 emojis = "0.9"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 mm-api = { path = "crates/mm-api" }
 mm-core = { path = "crates/mm-core" }
