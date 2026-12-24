@@ -504,3 +504,68 @@ fn bad_mentions_keep_the_post_with_no_mentions() {
         }
     }
 }
+
+fn thread_json_text() -> &'static str {
+    r#"{"id":"r1","reply_count":3,"last_reply_at":50,"last_viewed_at":40,"unread_replies":2,"unread_mentions":1,"participants":[{"id":"u1"}],"post":{"id":"r1","channel_id":"c1"}}"#
+}
+
+#[test]
+fn thread_updated_decodes_string_payload() {
+    let data = serde_json::json!({"thread": thread_json_text()});
+    let text = serde_json::json!({"event":"thread_updated","data":data,"broadcast":{"team_id":"t1"},"seq":5})
+        .to_string();
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::ThreadUpdated { team_id, thread }) => {
+            assert_eq!(team_id, "t1");
+            assert_eq!(thread.id, "r1");
+            assert_eq!(thread.unread_replies, 2);
+            assert_eq!(thread.post.channel_id, "c1");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn thread_updated_decodes_object_payload() {
+    let thread: serde_json::Value = serde_json::from_str(thread_json_text()).unwrap();
+    let text = serde_json::json!({"event":"thread_updated","data":{"thread":thread},"broadcast":{"team_id":"t1"},"seq":5})
+        .to_string();
+    assert!(matches!(
+        parse_event(&text).unwrap(),
+        Some(WsEvent::ThreadUpdated { thread, .. }) if thread.reply_count == 3
+    ));
+}
+
+#[test]
+fn thread_follow_changed_decodes() {
+    let text = r#"{"event":"thread_follow_changed","data":{"thread_id":"r1","state":false,"reply_count":3},"broadcast":{"team_id":"t1"},"seq":6}"#;
+    assert_eq!(
+        parse_event(text).unwrap(),
+        Some(WsEvent::ThreadFollowChanged {
+            team_id: "t1".into(),
+            thread_id: "r1".into(),
+            following: false,
+            reply_count: 3
+        })
+    );
+}
+
+#[test]
+fn thread_read_changed_without_thread_id_is_all() {
+    let text = r#"{"event":"thread_read_changed","data":{"timestamp":99,"unread_replies":0,"unread_mentions":0,"team_id":"t1"},"broadcast":{},"seq":7}"#;
+    assert_eq!(
+        parse_event(text).unwrap(),
+        Some(WsEvent::ThreadReadChanged {
+            team_id: "t1".into(),
+            thread_id: None,
+            timestamp: 99,
+            unread_replies: 0,
+            unread_mentions: 0
+        })
+    );
+    let one = r#"{"event":"thread_read_changed","data":{"thread_id":"r1","timestamp":99,"unread_replies":1,"unread_mentions":1},"broadcast":{"team_id":"t2"},"seq":8}"#;
+    assert!(matches!(
+        parse_event(one).unwrap(),
+        Some(WsEvent::ThreadReadChanged { team_id, thread_id: Some(id), .. }) if team_id == "t2" && id == "r1"
+    ));
+}

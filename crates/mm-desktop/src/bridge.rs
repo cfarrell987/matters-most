@@ -6,9 +6,21 @@ use std::sync::Arc;
 use iced::Subscription;
 use iced::futures::SinkExt;
 use iced::stream;
-use mm_core::{EngineConfig, KeyringStore, spawn};
+use mm_core::{EngineConfig, FileSettings, KeyringStore, MemorySettings, SettingsStore, spawn};
 
 use crate::app::Message;
+
+/// This app's settings file, or settings kept in memory only when the OS has
+/// no config directory.
+fn settings() -> Arc<dyn SettingsStore> {
+    match FileSettings::default_location() {
+        Some(file) => Arc::new(file),
+        None => {
+            tracing::warn!("no config directory; settings will not be kept");
+            Arc::new(MemorySettings::default())
+        }
+    }
+}
 
 /// Spawns the engine (sessions kept in the OS keychain), emits
 /// `Message::EngineReady` with its intent sender, then one `Message::Engine`
@@ -17,7 +29,8 @@ use crate::app::Message;
 pub fn engine_subscription() -> Subscription<Message> {
     Subscription::run(|| {
         stream::channel(100, async |mut tx| {
-            let (intents, mut outputs) = spawn(EngineConfig::new(Arc::new(KeyringStore)));
+            let (intents, mut outputs) =
+                spawn(EngineConfig::new(Arc::new(KeyringStore), settings()));
             if tx.send(Message::EngineReady(intents)).await.is_err() {
                 return;
             }

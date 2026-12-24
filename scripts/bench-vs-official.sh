@@ -45,12 +45,15 @@ kill_all() {
 
 # Window-relative coordinates
 if [ "$WHO" = ours ]; then
-  OFF="150 49"; TOWN="150 109"; IMG="150 142"; SCROLL="150 175"; DM="150 236"; LIST="600 350"
+  # Collapsed reply mode: the Threads entry sits above Favorites.
+  OFF="150 82"; TOWN="150 142"; IMG="150 175"; SCROLL="150 208"; DM="150 268"; LIST="600 350"
+  THREAD="390 672"; PANE="820 350"; PANE_CLOSE="1000 28"
 else
   OFF="100 268"; TOWN="111 402"; IMG="104 338"; SCROLL="102 370"; DM="120 498"; LIST="640 380"
+  THREAD="462 578"; PANE="800 350"; PANE_CLOSE="970 122"
 fi
 click() { xdotool mousemove --window $W $1 $2 click 1; }
-wheel() { xdotool mousemove --window $W $LIST; local i; for i in $(seq 1 $2); do xdotool click --repeat 5 --delay 20 $1; sleep 0.4; done; }
+wheel() { xdotool mousemove --window $W ${3:-$LIST}; local i; for i in $(seq 1 $2); do xdotool click --repeat 5 --delay 20 $1; sleep 0.4; done; }
 
 sampler_start() { ( peak=0; while :; do m=$(mem); p=${m%% *}; [ "$p" -gt "$peak" ] && peak=$p && echo $peak > $S/peak-$WHO; sleep 1; done ) & SAMPLER=$!; echo $SAMPLER > $S/sampler-$WHO.pid; echo 0 > $S/peak-$WHO; }
 sampler_stop() { kill $(cat $S/sampler-$WHO.pid) 2>/dev/null; cat $S/peak-$WHO; }
@@ -84,6 +87,8 @@ sleep 5
 idle() { sleep 120; }
 scroll_test() { click $SCROLL; sleep 4; wheel 4 150; wheel 5 150; }
 image_test() { click $IMG; sleep 6; wheel 4 150; wheel 5 150; wheel 4 150; }
+# Off-Topic's newest root is a 30+ reply thread (see docs/dev/testing.md, Plan 4a).
+thread_open() { click $OFF; sleep 4; click $THREAD; sleep 4; wheel 4 40 "$PANE"; wheel 5 40 "$PANE"; click $PANE_CLOSE; sleep 2; }
 switch5() { local c; for c in "$TOWN" "$IMG" "$SCROLL" "$DM" "$OFF"; do click $c; sleep 3; done; }
 
 click $OFF; sleep 4
@@ -91,5 +96,6 @@ scenario idle idle
 scenario scroll scroll_test
 scenario images image_test
 scenario switch switch5
+scenario thread thread_open
 click $OFF; sleep 2
 echo done >> $OUT

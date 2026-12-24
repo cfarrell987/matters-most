@@ -4,6 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::rich::{RichPost, rich_post};
+use crate::settings::ReplyMode;
+use crate::threads::{Inbox, ThreadInfo};
 use mm_api::{
     Channel, ChannelMember, ChannelType, Post, PostList, SidebarCategories, Team, TeamUnread, User,
 };
@@ -32,6 +34,17 @@ pub struct Store {
     pub focused: bool,
     /// Ids of posts already counted by `apply_posted`.
     pub(crate) counted_posts: HashSet<String>,
+    /// This app's reply-mode choice for the signed-in account, if any.
+    pub local_reply_mode: Option<ReplyMode>,
+    /// Summaries of threads, keyed by root id.
+    pub threads: HashMap<String, ThreadInfo>,
+    /// Loaded replies of a thread, keyed by root id, oldest first.
+    pub thread_posts: HashMap<String, Vec<String>>,
+    pub inbox: Option<Inbox>,
+    /// Root id of the thread shown in the side pane.
+    pub open_thread: Option<String>,
+    /// Whether the Threads inbox is shown instead of a channel.
+    pub threads_view: bool,
 }
 
 impl Default for Store {
@@ -56,6 +69,12 @@ impl Default for Store {
             team_unreads: HashMap::new(),
             focused: true,
             counted_posts: HashSet::new(),
+            local_reply_mode: None,
+            threads: HashMap::new(),
+            thread_posts: HashMap::new(),
+            inbox: None,
+            open_thread: None,
+            threads_view: false,
         }
     }
 }
@@ -129,6 +148,9 @@ impl Store {
 
     pub fn merge_post_list(&mut self, channel_id: &str, list: PostList) {
         for (_, post) in list.posts {
+            if post.root_id.is_empty() {
+                self.apply_thread_fields(&post);
+            }
             self.upsert_into(channel_id, post);
         }
     }
@@ -142,25 +164,9 @@ impl Store {
     }
 
     fn upsert_into(&mut self, channel_id: &str, post: Post) {
-        self.newest_seen_at = self.newest_seen_at.max(post.create_at).max(post.update_at);
-
-        if let Some(existing) = self.posts.get(&post.id)
-            && post.update_at < existing.update_at
-        {
+        let Some((id, create_at, deleted)) = self.store_post(post) else {
             return;
-        }
-
-        let id = post.id.clone();
-        let create_at = post.create_at;
-        let deleted = post.delete_at > 0;
-        let unchanged = self.posts.get(&id).is_some_and(|old| *old == post);
-        if deleted {
-            self.rich.remove(&id);
-        } else if !(unchanged && self.rich.contains_key(&id)) {
-            self.rich.insert(id.clone(), Arc::new(rich_post(&post)));
-        }
-        self.posts.insert(id.clone(), post);
-
+        };
         let list = self
             .channel_posts
             .entry(channel_id.to_string())
@@ -175,6 +181,31 @@ impl Store {
             (other_at, other.as_str()) < (create_at, id.as_str())
         });
         list.insert(pos, id);
+    }
+
+    /// Stores a post in `posts` and `rich` without placing it in any list.
+    /// Returns its id, `create_at` and whether it is deleted, or `None` when
+    /// the stored copy is newer.
+    pub(crate) fn store_post(&mut self, post: Post) -> Option<(String, i64, bool)> {
+        self.newest_seen_at = self.newest_seen_at.max(post.create_at).max(post.update_at);
+
+        if let Some(existing) = self.posts.get(&post.id)
+            && post.update_at < existing.update_at
+        {
+            return None;
+        }
+
+        let id = post.id.clone();
+        let create_at = post.create_at;
+        let deleted = post.delete_at > 0;
+        let unchanged = self.posts.get(&id).is_some_and(|old| *old == post);
+        if deleted {
+            self.rich.remove(&id);
+        } else if !(unchanged && self.rich.contains_key(&id)) {
+            self.rich.insert(id.clone(), Arc::new(rich_post(&post)));
+        }
+        self.posts.insert(id.clone(), post);
+        Some((id, create_at, deleted))
     }
 
     /// Author ids of stored posts and DM partners that have no entry in `users`.

@@ -176,6 +176,9 @@ fn post_body_builds_every_block_kind() {
         body: Arc::new(rich),
         continuation: false,
         is_system: false,
+        root_id: String::new(),
+        thread: None,
+        reply_to: None,
     };
     let vm = mm_core::ViewModel {
         session: mm_core::SessionState::Starting,
@@ -189,6 +192,11 @@ fn post_body_builds_every_block_kind() {
         error: None,
         media: Default::default(),
         me_username: "alice".into(),
+        reply_mode: mm_core::ReplyMode::Inline,
+        reply_mode_scope: mm_core::ModeScope::ThisApp,
+        thread_pane: None,
+        threads_view: None,
+        threads_entry: None,
     };
     let file_key = MediaKey::External("https://i.example/f.png".into());
     let mut post = post;

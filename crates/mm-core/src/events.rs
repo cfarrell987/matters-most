@@ -18,6 +18,12 @@ pub enum Effect {
     RefreshTeamUnreads,
     /// The open channel is gone: open the current team's default channel.
     ReloadOpenChannelElsewhere,
+    /// Tell the server the open thread was read (the store is updated first).
+    MarkThreadRead(String),
+    /// Refetch the Threads inbox's unread totals.
+    RefreshThreadTotals,
+    /// Fetch a followed thread whose root isn't stored.
+    FetchThread(String),
 }
 
 fn is_me(store: &Store, user_id: &str) -> bool {
@@ -55,6 +61,9 @@ fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> 
     if is_new && !counted {
         store.apply_posted(&post, mentions);
     }
+    if is_new && !post.root_id.is_empty() {
+        store.apply_reply(&post, 1);
+    }
     let mut effects = vec![Effect::FetchMissingUsers];
     let viewing = store.focused && store.open_channel.as_deref() == Some(channel_id.as_str());
     if is_new && viewing && !mine {
@@ -62,6 +71,9 @@ fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> 
     }
     if is_new && other_team {
         effects.push(Effect::RefreshTeamUnreads);
+    }
+    if is_new && store.focused && !mine && store.open_thread.as_ref() == Some(&post.root_id) {
+        effects.push(Effect::MarkThreadRead(post.root_id));
     }
     effects
 }
@@ -117,7 +129,17 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             mentions,
             team_id,
         } => posted(store, post, &mentions, &team_id),
-        WsEvent::PostEdited(post) | WsEvent::PostDeleted(post) => {
+        WsEvent::PostEdited(post) => {
+            // Edit events may omit the thread fields: only a non-zero count
+            // is news.
+            if post.root_id.is_empty() && post.reply_count > 0 {
+                store.apply_thread_fields(&post);
+            }
+            store.upsert_post(post);
+            vec![Effect::FetchMissingUsers]
+        }
+        WsEvent::PostDeleted(post) => {
+            store.apply_post_deleted(&post);
             store.upsert_post(post);
             vec![Effect::FetchMissingUsers]
         }
@@ -174,6 +196,9 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
+        event @ (WsEvent::ThreadUpdated { .. }
+        | WsEvent::ThreadFollowChanged { .. }
+        | WsEvent::ThreadReadChanged { .. }) => store.apply_thread_event(event),
         WsEvent::Other(_) => Vec::new(),
     }
 }
@@ -188,6 +213,8 @@ mod tests {
     };
 
     use super::*;
+
+    mod threads;
 
     /// Me = "me", current team "t1" with Open channel "c1" (open, focused).
     fn store() -> Store {

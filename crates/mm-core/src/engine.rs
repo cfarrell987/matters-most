@@ -5,6 +5,7 @@ mod connection;
 mod effects;
 mod media;
 mod session;
+mod threads;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -18,7 +19,9 @@ use url::Url;
 
 use crate::rich::MediaKey;
 use crate::session::TokenStore;
+use crate::settings::{ReplyMode, SettingsStore};
 use crate::store::Store;
+use crate::threads::INBOX_PAGE_SIZE;
 use crate::view::{ConnState, SessionState, ViewModel, build_view};
 use effects::{Throttle, now_ms};
 
@@ -36,9 +39,11 @@ pub enum Intent {
     SelectTeam(String),
     OpenChannel(String),
     LoadOlder,
+    /// Post `text`; with `root_id`, as a reply in that thread.
     Send {
         channel_id: String,
         text: String,
+        root_id: Option<String>,
     },
     Logout,
     /// The app window gained (`true`) or lost focus.
@@ -51,6 +56,18 @@ pub enum Intent {
     OpenChannelByName(String),
     /// The window's display scale factor: images decode to fit it.
     SetScale(f32),
+    /// Show this thread (root id) in the side pane.
+    OpenThread(String),
+    CloseThread,
+    /// Show the Threads inbox in place of the channel.
+    ShowThreads,
+    /// Fetch the inbox's next page.
+    LoadMoreThreads,
+    FollowThread {
+        root_id: String,
+        follow: bool,
+    },
+    SetReplyMode(ReplyMode),
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -72,10 +89,15 @@ impl fmt::Debug for Intent {
             Intent::SelectTeam(id) => f.debug_tuple("SelectTeam").field(id).finish(),
             Intent::OpenChannel(id) => f.debug_tuple("OpenChannel").field(id).finish(),
             Intent::LoadOlder => f.write_str("LoadOlder"),
-            Intent::Send { channel_id, text } => f
+            Intent::Send {
+                channel_id,
+                text,
+                root_id,
+            } => f
                 .debug_struct("Send")
                 .field("channel_id", channel_id)
                 .field("text", text)
+                .field("root_id", root_id)
                 .finish(),
             Intent::Logout => f.write_str("Logout"),
             Intent::WindowFocused(on) => f.debug_tuple("WindowFocused").field(on).finish(),
@@ -83,6 +105,16 @@ impl fmt::Debug for Intent {
             Intent::LoadMedia(keys) => f.debug_tuple("LoadMedia").field(keys).finish(),
             Intent::OpenChannelByName(n) => f.debug_tuple("OpenChannelByName").field(n).finish(),
             Intent::SetScale(s) => f.debug_tuple("SetScale").field(s).finish(),
+            Intent::OpenThread(id) => f.debug_tuple("OpenThread").field(id).finish(),
+            Intent::CloseThread => f.write_str("CloseThread"),
+            Intent::ShowThreads => f.write_str("ShowThreads"),
+            Intent::LoadMoreThreads => f.write_str("LoadMoreThreads"),
+            Intent::FollowThread { root_id, follow } => f
+                .debug_struct("FollowThread")
+                .field("root_id", root_id)
+                .field("follow", follow)
+                .finish(),
+            Intent::SetReplyMode(mode) => f.debug_tuple("SetReplyMode").field(mode).finish(),
         }
     }
 }
@@ -90,8 +122,15 @@ impl fmt::Debug for Intent {
 #[derive(Debug, Clone)]
 pub enum Output {
     View(Arc<ViewModel>),
-    SendOk,
-    SendFailed { text: String, error: String },
+    /// A post was sent; `root_id` is the thread it replied in, if any.
+    SendOk {
+        root_id: Option<String>,
+    },
+    SendFailed {
+        text: String,
+        error: String,
+        root_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +160,8 @@ impl Backoff {
 
 pub struct EngineConfig {
     pub token_store: Arc<dyn TokenStore>,
+    /// This app's own choices, such as the reply mode.
+    pub settings: Arc<dyn SettingsStore>,
     pub page_size: u32,
     pub backoff: Backoff,
     /// WebSocket heartbeat and connect timeouts.
@@ -133,15 +174,24 @@ pub struct EngineConfig {
     pub mark_viewed_interval: Duration,
     /// At most one team-unreads refresh per this interval.
     pub team_unreads_interval: Duration,
+    /// At most one mark-thread-read call per thread per this interval.
+    pub thread_read_interval: Duration,
+    /// At most one inbox-totals refresh per this interval.
+    pub thread_totals_interval: Duration,
+    /// Threads per inbox page. The store counts a page shorter than
+    /// `INBOX_PAGE_SIZE` as the last, so keep the two equal.
+    pub inbox_page_size: u32,
 }
 
 impl EngineConfig {
     /// Defaults: 60 posts per page, 1 s to 30 s backoff, default `WsConfig`,
     /// no WS override, presence every 60 s, mark-as-read at most every 2 s
-    /// per channel, team unreads at most every 5 s.
-    pub fn new(token_store: Arc<dyn TokenStore>) -> EngineConfig {
+    /// per channel, team unreads at most every 5 s, thread reads (per
+    /// thread) and inbox totals at most every 5 s, 25 threads per inbox page.
+    pub fn new(token_store: Arc<dyn TokenStore>, settings: Arc<dyn SettingsStore>) -> EngineConfig {
         EngineConfig {
             token_store,
+            settings,
             page_size: 60,
             backoff: Backoff::default(),
             ws: WsConfig::default(),
@@ -149,6 +199,9 @@ impl EngineConfig {
             presence_interval: Duration::from_secs(60),
             mark_viewed_interval: Duration::from_secs(2),
             team_unreads_interval: Duration::from_secs(5),
+            thread_read_interval: Duration::from_secs(5),
+            thread_totals_interval: Duration::from_secs(5),
+            inbox_page_size: INBOX_PAGE_SIZE,
         }
     }
 }
@@ -228,6 +281,12 @@ struct Engine {
     presence_at: Option<Instant>,
     view_throttle: Throttle<String>,
     unreads_throttle: Throttle<()>,
+    thread_read_throttle: Throttle<String>,
+    totals_throttle: Throttle<()>,
+    /// The open thread has replies not yet marked read: the window was
+    /// unfocused when it opened or when a reply arrived.
+    thread_read_due: bool,
+    thread_reads: threads::HeldReads,
     media: media::Media,
 }
 
@@ -275,6 +334,10 @@ impl Engine {
         Engine {
             view_throttle: Throttle::new(config.mark_viewed_interval),
             unreads_throttle: Throttle::new(config.team_unreads_interval),
+            thread_read_throttle: Throttle::new(config.thread_read_interval),
+            totals_throttle: Throttle::new(config.thread_totals_interval),
+            thread_read_due: false,
+            thread_reads: Default::default(),
             config,
             out,
             client: None,
@@ -412,13 +475,26 @@ impl Engine {
             Intent::SelectTeam(team_id) => self.select_team(team_id).await,
             Intent::OpenChannel(channel_id) => self.open_channel(channel_id).await,
             Intent::LoadOlder => self.load_older().await,
-            Intent::Send { channel_id, text } => self.send(channel_id, text).await,
+            Intent::Send {
+                channel_id,
+                text,
+                root_id,
+            } => self.send(channel_id, text, root_id).await,
             Intent::Logout => self.logout().await,
             Intent::WindowFocused(focused) => self.window_focused(focused).await,
             Intent::ToggleCategory(id) => self.toggle_category(id).await,
             Intent::LoadMedia(keys) => self.load_media(&keys),
             Intent::OpenChannelByName(name) => self.open_channel_by_name(&name).await,
             Intent::SetScale(scale) => self.media.set_scale(scale),
+            Intent::OpenThread(root_id) => self.open_thread(root_id).await,
+            Intent::CloseThread => {
+                self.store.open_thread = None;
+                self.thread_read_due = false;
+            }
+            Intent::ShowThreads => self.show_threads().await,
+            Intent::LoadMoreThreads => self.load_more_threads().await,
+            Intent::FollowThread { root_id, follow } => self.follow_thread(root_id, follow).await,
+            Intent::SetReplyMode(mode) => self.set_reply_mode(mode).await,
         }
     }
 
@@ -458,8 +534,9 @@ impl Engine {
     /// Fetches the channel's next history page; marks it exhausted when empty.
     async fn fetch_page(&mut self, client: &Client, channel_id: &str) -> Result<(), ApiError> {
         let page = self.paging.get(channel_id).map_or(0, |p| p.next_page);
+        let collapsed = self.store.crt_enabled();
         let list = client
-            .channel_posts(channel_id, page, self.config.page_size)
+            .channel_posts(channel_id, page, self.config.page_size, collapsed)
             .await?;
         let paging = self.paging.entry(channel_id.to_string()).or_default();
         if list.order.is_empty() {
@@ -496,6 +573,7 @@ impl Engine {
         let result = async {
             self.load_team(&client, &team_id).await?;
             self.fetch_missing_users(&client).await?;
+            self.load_inbox(&client).await?;
             // The team just left now shows the server's badge.
             self.refresh_team_unreads(&client).await.map(|_| ())
         }
@@ -508,6 +586,7 @@ impl Engine {
             return;
         };
         self.media.cache.clear_failed();
+        self.store.threads_view = false;
         let result = async {
             self.show_channel(&client, channel_id).await?;
             self.fetch_missing_users(&client).await
@@ -533,21 +612,27 @@ impl Engine {
         self.rest_done(result);
     }
 
-    async fn send(&mut self, channel_id: String, text: String) {
+    async fn send(&mut self, channel_id: String, text: String, root_id: Option<String>) {
         let Some(client) = self.client.clone() else {
             let _ = self.out.send(Output::SendFailed {
                 text,
                 error: "Not sent: not signed in".to_string(),
+                root_id,
             });
             return;
         };
-        match client.create_post(&channel_id, &text, None).await {
+        match client
+            .create_post(&channel_id, &text, root_id.as_deref())
+            .await
+        {
             Ok(post) => {
+                // Its WebSocket event will find it stored and count nothing.
                 if self.store.upsert_post(post.clone()) {
                     self.store.apply_posted(&post, &[]);
+                    self.store.apply_reply(&post, 1);
                 }
                 self.emit();
-                let _ = self.out.send(Output::SendOk);
+                let _ = self.out.send(Output::SendOk { root_id });
             }
             Err(error) => {
                 tracing::warn!(%error, "send failed");
@@ -558,6 +643,7 @@ impl Engine {
                 let _ = self.out.send(Output::SendFailed {
                     text,
                     error: message,
+                    root_id,
                 });
             }
         }

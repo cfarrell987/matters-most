@@ -548,3 +548,76 @@ async fn file_preview_and_emoji_image_fetch() {
         &emoji[..4.min(emoji.len())]
     );
 }
+
+/// Alice roots and replies; the thread endpoints agree. Follow, unfollow and
+/// follow again all succeed, and marking read zeroes the unread counts.
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn live_thread_roundtrip() {
+    let Some(url) = live_url() else { return };
+    let alice = alice_client(&url).await;
+    let me = alice.me().await.unwrap();
+    let team = test_team(&alice).await;
+    let channel = town_square_id(&alice).await;
+    let root = alice
+        .create_post(&channel, &format!("thread root {}", random_suffix()), None)
+        .await
+        .unwrap();
+    alice
+        .create_post(&channel, "thread reply", Some(&root.id))
+        .await
+        .unwrap();
+
+    let thread = alice.post_thread(&root.id).await.unwrap();
+    assert_eq!(thread.order.len(), 2);
+    assert!(thread.posts.contains_key(&root.id));
+
+    let list = alice
+        .user_threads(&me.id, &team.id, None, 25, false)
+        .await
+        .unwrap();
+    let found = list
+        .threads
+        .iter()
+        .find(|t| t.id == root.id)
+        .expect("root in the threads list");
+    assert!(found.reply_count >= 1);
+
+    for follow in [true, false, true] {
+        alice
+            .set_thread_following(&me.id, &team.id, &root.id, follow)
+            .await
+            .unwrap();
+    }
+    let read = alice
+        .mark_thread_read(&me.id, &team.id, &root.id, now_ms())
+        .await
+        .unwrap();
+    assert_eq!(read.unread_replies, 0);
+}
+
+/// Admin replies in a thread alice follows; alice's socket gets `thread_updated`.
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn live_thread_ws_events() {
+    let Some(url) = live_url() else { return };
+    let alice = alice_client(&url).await;
+    let admin = admin_client(&url).await;
+    let channel = town_square_id(&alice).await;
+    let root = alice
+        .create_post(&channel, &format!("ws thread {}", random_suffix()), None)
+        .await
+        .unwrap();
+
+    let mut ws = alice.websocket().await.unwrap();
+    admin
+        .create_post(&channel, "admin reply", Some(&root.id))
+        .await
+        .unwrap();
+    let thread = wait_for(&mut ws, 10, "ThreadUpdated", |e| match e {
+        WsEvent::ThreadUpdated { thread, .. } if thread.id == root.id => Some(thread),
+        _ => None,
+    })
+    .await;
+    assert!(thread.reply_count >= 1);
+}

@@ -88,6 +88,13 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
         self.pending.insert(key);
     }
 
+    /// A due call for `key` was not made after all: the next one is
+    /// admitted at once.
+    pub(super) fn forget(&mut self, key: &K) {
+        self.pending.remove(key);
+        self.last.remove(key);
+    }
+
     pub(super) fn clear(&mut self) {
         self.last.clear();
         self.pending.clear();
@@ -151,6 +158,9 @@ impl Engine {
             Effect::MarkViewed(id) => self.mark_viewed(client, id).await,
             Effect::RefreshTeamUnreads => self.refresh_team_unreads(client).await,
             Effect::ReloadOpenChannelElsewhere => self.open_default(client).await.map(|()| true),
+            Effect::MarkThreadRead(id) => self.mark_thread_read(client, &id).await,
+            Effect::RefreshThreadTotals => self.refresh_thread_totals(client).await,
+            Effect::FetchThread(id) => self.fetch_thread(client, &id).await,
         }
     }
 
@@ -321,6 +331,8 @@ impl Engine {
             self.presence_at,
             self.view_throttle.next_due(),
             self.unreads_throttle.next_due(),
+            self.thread_read_throttle.next_due(),
+            self.totals_throttle.next_due(),
         ]
         .into_iter()
         .flatten()
@@ -352,7 +364,7 @@ impl Engine {
             if !self.unreads_throttle.take_due(now).is_empty() {
                 self.fetch_team_unreads(&client).await?;
             }
-            Ok(())
+            self.flush_thread_calls(&client, now).await
         }
         .await;
         if let Err(error) = result {
@@ -360,22 +372,24 @@ impl Engine {
         }
     }
 
+    /// Focus regained marks the open channel and the open thread read if
+    /// they have anything unread.
     pub(super) async fn window_focused(&mut self, focused: bool) {
         self.store.focused = focused;
-        let (true, Some(client), Some(open)) = (
-            focused,
-            self.client.clone(),
-            self.store.open_channel.clone(),
-        ) else {
+        let (true, Some(client)) = (focused, self.client.clone()) else {
             return;
         };
-        let unread = self.store.channel_unread(&open);
-        if !unread.unread && unread.mentions == 0 {
-            return;
+        if let Some(open) = self.store.open_channel.clone() {
+            let unread = self.store.channel_unread(&open);
+            if unread.unread || unread.mentions > 0 {
+                self.store.apply_viewed(&open, now_ms());
+                self.emit();
+                if let Err(error) = self.mark_viewed(&client, open).await {
+                    return self.rest_failed(error);
+                }
+            }
         }
-        self.store.apply_viewed(&open, now_ms());
-        self.emit();
-        if let Err(error) = self.mark_viewed(&client, open).await {
+        if let Err(error) = self.focus_open_thread(&client).await {
             self.rest_failed(error);
         }
     }

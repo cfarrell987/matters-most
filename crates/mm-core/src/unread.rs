@@ -1,7 +1,8 @@
-//! Unread, mention and mute rules over the store (CRT-aware).
+//! Reply mode, and unread, mention and mute rules over the store (CRT-aware).
 
 use mm_api::Post;
 
+use crate::settings::{ModeScope, ReplyMode};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -11,8 +12,10 @@ pub struct Unread {
 }
 
 impl Store {
-    /// Whether collapsed reply threads are in effect for the user.
-    pub fn crt_enabled(&self) -> bool {
+    /// The reply mode in effect: the account preference where the server
+    /// lets the user choose, else this app's local choice, else the server's
+    /// default.
+    pub fn reply_mode(&self) -> ReplyMode {
         let pref = self
             .preferences
             .get(&(
@@ -20,12 +23,30 @@ impl Store {
                 "collapsed_reply_threads".to_string(),
             ))
             .map(String::as_str);
-        match self.crt_server.as_str() {
-            "always_on" => true,
+        let collapsed = match self.crt_server.as_str() {
             "default_on" => pref != Some("off"),
             "default_off" => pref == Some("on"),
-            _ => false,
+            "always_on" => return self.local_reply_mode.unwrap_or(ReplyMode::Collapsed),
+            _ => return self.local_reply_mode.unwrap_or(ReplyMode::Inline),
+        };
+        if collapsed {
+            ReplyMode::Collapsed
+        } else {
+            ReplyMode::Inline
         }
+    }
+
+    /// Where a change of reply mode is stored.
+    pub fn reply_mode_scope(&self) -> ModeScope {
+        match self.crt_server.as_str() {
+            "default_on" | "default_off" => ModeScope::Account,
+            _ => ModeScope::ThisApp,
+        }
+    }
+
+    /// Whether collapsed reply threads are in effect for the user.
+    pub fn crt_enabled(&self) -> bool {
+        self.reply_mode() == ReplyMode::Collapsed
     }
 
     /// Updates the channel and member counters for a post that just arrived.
@@ -199,6 +220,93 @@ mod tests {
                 );
             }
             assert_eq!(s.crt_enabled(), want, "{server} / {pref:?}");
+        }
+    }
+
+    #[test]
+    fn reply_mode_resolution_table() {
+        use crate::settings::ReplyMode::{Collapsed, Inline};
+        let cases = [
+            ("always_on", None, None, Collapsed),
+            ("always_on", None, Some(Inline), Inline),
+            ("always_on", Some("off"), None, Collapsed),
+            ("always_on", Some("off"), Some(Collapsed), Collapsed),
+            ("disabled", None, Some(Collapsed), Collapsed),
+            ("disabled", None, None, Inline),
+            ("disabled", Some("on"), None, Inline),
+            ("default_on", Some("off"), Some(Collapsed), Inline),
+            ("default_on", None, Some(Inline), Collapsed),
+            ("default_on", Some("on"), None, Collapsed),
+            ("default_off", Some("on"), None, Collapsed),
+            ("default_off", None, Some(Collapsed), Inline),
+            ("default_off", Some("off"), None, Inline),
+            ("", None, None, Inline),
+            ("", None, Some(Collapsed), Collapsed),
+            ("bogus", Some("on"), None, Inline),
+        ];
+        for (server, pref, local, want) in cases {
+            let mut s = Store {
+                crt_server: server.into(),
+                local_reply_mode: local,
+                ..Default::default()
+            };
+            if let Some(v) = pref {
+                s.preferences.insert(
+                    ("display_settings".into(), "collapsed_reply_threads".into()),
+                    v.into(),
+                );
+            }
+            assert_eq!(s.reply_mode(), want, "{server} / {pref:?} / {local:?}");
+            assert_eq!(
+                s.crt_enabled(),
+                want == Collapsed,
+                "{server} / {pref:?} / {local:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_under_always_on_uses_full_counts() {
+        let mut s = store();
+        s.local_reply_mode = Some(crate::settings::ReplyMode::Inline);
+        s.focused = false;
+        s.apply_posted(&post("p1", "bob", "root1"), &[]);
+        assert_eq!(
+            s.channel_unread("c1"),
+            Unread {
+                unread: true,
+                mentions: 0
+            }
+        );
+        s.apply_posted(&post("p2", "bob", "root1"), &me_mentioned());
+        assert_eq!(
+            s.channel_unread("c1"),
+            Unread {
+                unread: true,
+                mentions: 1
+            }
+        );
+        // The same store in Collapsed mode ignores both replies.
+        s.local_reply_mode = None;
+        assert_eq!(s.channel_unread("c1"), Unread::default());
+    }
+
+    #[test]
+    fn reply_mode_scope_by_server() {
+        use crate::settings::ModeScope::{Account, ThisApp};
+        for (server, want) in [
+            ("default_on", Account),
+            ("default_off", Account),
+            ("always_on", ThisApp),
+            ("disabled", ThisApp),
+            ("", ThisApp),
+            ("bogus", ThisApp),
+        ] {
+            let s = Store {
+                crt_server: server.into(),
+                ..Default::default()
+            };
+            assert_eq!(s.reply_mode_scope(), want, "{server}");
         }
     }
 
