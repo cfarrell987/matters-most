@@ -234,9 +234,14 @@ pub(crate) fn other_team_badge(store: &Store, team_id: &str) -> (bool, i64) {
     }
 }
 
-/// `(unread, mentions)` badge for the current team, from its listed channels.
+/// `(unread, mentions)` badge for the current team, from its listed Open
+/// and Private channels. Direct and Group channels belong to no team, so they
+/// don't count (ruling R3).
 pub(crate) fn current_team_badge(sections: &[SidebarSection]) -> (bool, i64) {
-    let channels = sections.iter().flat_map(|s| &s.channels);
+    let channels = sections
+        .iter()
+        .flat_map(|s| &s.channels)
+        .filter(|c| !matches!(c.kind, ChannelType::Direct | ChannelType::Group));
     let unread = channels.clone().any(|c| c.unread && !c.muted);
     (unread, channels.map(|c| c.mentions).sum())
 }
@@ -625,6 +630,40 @@ mod tests {
         let t = view_of(&s).teams[0].clone();
         assert!(t.unread);
         assert_eq!(t.mentions, 4);
+
+        // A DM mention is not this team's (ruling R3).
+        add(&mut s, chan("d", ChannelType::Direct));
+        make_unread(&mut s, "d");
+        s.members.get_mut("d").unwrap().mention_count = 2;
+        assert_eq!(view_of(&s).teams[0].mentions, 4);
+    }
+
+    #[test]
+    fn current_team_badge_excludes_direct_and_group_channels() {
+        let mut s = store();
+        s.teams.push(mm_api::Team {
+            id: "t1".into(),
+            ..Default::default()
+        });
+        for (id, kind) in [("d", ChannelType::Direct), ("g", ChannelType::Group)] {
+            add(&mut s, chan(id, kind));
+            make_unread(&mut s, id);
+            s.members.get_mut(id).unwrap().mention_count = 1;
+        }
+        let v = view_of(&s);
+        // Listed and badged in the sidebar, but not on the team.
+        assert!(find(&v, "d").unread && find(&v, "g").mentions == 1);
+        let t = &v.teams[0];
+        assert!(!t.unread);
+        assert_eq!(t.mentions, 0);
+    }
+
+    fn find<'a>(v: &'a crate::view::ViewModel, id: &str) -> &'a ChannelItem {
+        v.sections
+            .iter()
+            .flat_map(|s| &s.channels)
+            .find(|c| c.id == id)
+            .unwrap()
     }
 
     #[test]

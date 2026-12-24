@@ -225,6 +225,7 @@
   7. The `DirectMessages` section shows at most `limit` channels after sorting. `limit` comes from the preference `("sidebar_settings","limit_visible_dms_gms")` parsed as a number; default **20**; `"all"` or unparseable → unlimited. Unread, mentioned and open DMs beyond the limit are still shown, at their sorted positions.
   8. Team badges:
      - The current team sums its listed channels: `unread` = any unread channel that isn't muted; `mentions` = the sum of mentions.
+       - *Changed by ruling R3 (final review): Direct and Group channels are excluded from the current team's badge.*
      - Other teams use `team_unreads`: `unread` = `msg_count_root > 0` under CRT, else `msg_count > 0`; `mentions` = the matching mention field.
 
 - [ ] **Step 1: Write failing tests** for each numbered rule:

@@ -122,10 +122,23 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             vec![Effect::FetchMissingUsers]
         }
         WsEvent::ChannelsViewed { times } => {
+            // Read elsewhere in another team (or one not loaded): its badge
+            // comes from the server's team unreads.
+            let current = store.current_team.as_deref().unwrap_or_default();
+            let elsewhere = times.keys().any(|id| {
+                store
+                    .channels
+                    .get(id)
+                    .is_none_or(|c| !c.team_id.is_empty() && c.team_id != current)
+            });
             for (channel_id, at) in times {
                 store.apply_viewed(&channel_id, at);
             }
-            Vec::new()
+            if elsewhere {
+                vec![Effect::RefreshTeamUnreads]
+            } else {
+                Vec::new()
+            }
         }
         WsEvent::CategoriesUpdated(categories) => categories_updated(store, categories),
         WsEvent::CategoriesChanged { team_id } => vec![Effect::RefetchCategories(team_id)],
@@ -352,6 +365,43 @@ mod tests {
         assert!(!s.channel_unread("c1").unread && !s.channel_unread("c2").unread);
         assert_eq!(s.channel_unread("c1").mentions, 0);
         assert_eq!(s.members["c2"].last_viewed_at, 800);
+    }
+
+    #[test]
+    fn channels_viewed_elsewhere_in_other_or_unknown_team_refreshes_team_unreads() {
+        let mut s = store();
+        let viewed = |id: &str| WsEvent::ChannelsViewed {
+            times: HashMap::from([(id.to_string(), 700)]),
+        };
+        // The current team's channel, and a DM: the store has it all.
+        assert!(apply_event(&mut s, viewed("c1")).is_empty());
+        s.channels.insert(
+            "dm".into(),
+            Channel {
+                id: "dm".into(),
+                kind: ChannelType::Direct,
+                ..Default::default()
+            },
+        );
+        assert!(apply_event(&mut s, viewed("dm")).is_empty());
+        // Another team's badge may have changed.
+        assert_eq!(
+            apply_event(&mut s, viewed("nope")),
+            [Effect::RefreshTeamUnreads]
+        );
+        s.channels.insert(
+            "x".into(),
+            Channel {
+                id: "x".into(),
+                team_id: "t2".into(),
+                kind: ChannelType::Open,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            apply_event(&mut s, viewed("x")),
+            [Effect::RefreshTeamUnreads]
+        );
     }
 
     fn cat(id: &str, team: &str, collapsed: bool, ids: &[&str]) -> SidebarCategory {

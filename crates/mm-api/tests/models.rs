@@ -81,6 +81,13 @@ fn unknown_category_type_is_unknown() {
 }
 
 #[test]
+fn category_without_type_is_unknown() {
+    let c: SidebarCategory = serde_json::from_str(r#"{"id": "cat1"}"#).unwrap();
+    assert_eq!(c.kind, CategoryType::Unknown);
+    assert_eq!(CategoryType::default(), CategoryType::Unknown);
+}
+
+#[test]
 fn category_roundtrips_with_type_field() {
     let c: SidebarCategories = serde_json::from_str(&fixture("categories.json")).unwrap();
     let v = serde_json::to_value(&c.categories[1]).unwrap();

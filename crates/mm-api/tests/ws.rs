@@ -477,12 +477,30 @@ fn bad_inner_json_is_decode_error() {
         ),
         ("channel_updated", r#"{"channel":"{oops"}"#),
         ("preferences_changed", r#"{"preferences":"{oops"}"#),
-        ("posted", r#"{"mentions":"{oops","post":"{}"}"#),
+        ("posted", r#"{"mentions":"[]","post":"{oops"}"#),
     ] {
         let text = frame(name, data, "{}");
         assert!(
             matches!(parse_event(&text), Err(ApiError::Decode(_))),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn bad_mentions_keep_the_post_with_no_mentions() {
+    let post = r#"{\"id\":\"p1\",\"channel_id\":\"c1\"}"#;
+    for mentions in [r#""{oops""#, "null", "42", r#""[1,2]""#] {
+        let data = format!(r#"{{"mentions":{mentions},"post":"{post}"}}"#);
+        let text = frame("posted", &data, "{}");
+        match parse_event(&text) {
+            Ok(Some(WsEvent::Posted {
+                post, mentions: m, ..
+            })) => {
+                assert_eq!(post.id, "p1", "{mentions}");
+                assert!(m.is_empty(), "{mentions}");
+            }
+            other => panic!("{mentions}: {other:?}"),
+        }
     }
 }

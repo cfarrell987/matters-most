@@ -133,11 +133,14 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
             connection_id: str_field("connection_id"),
         },
         "posted" => {
-            // Absent mentions mean none; a present but malformed string is an error.
-            let mentions = if data.get("mentions").is_some() {
-                decode_inner(data, "mentions")?
-            } else {
-                Vec::new()
+            // Absent mentions mean none. Malformed ones (null, not a string,
+            // bad JSON) also mean none rather than losing the whole post.
+            let mentions = match data.get("mentions") {
+                None => Vec::new(),
+                Some(_) => decode_inner(data, "mentions").unwrap_or_else(|error| {
+                    tracing::debug!(%error, "ignoring undecodable posted mentions");
+                    Vec::new()
+                }),
             };
             WsEvent::Posted {
                 post: decode_post(data)?,

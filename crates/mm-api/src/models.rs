@@ -90,7 +90,6 @@ pub struct ApiErrorBody {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub enum CategoryType {
-    #[default]
     #[serde(rename = "custom")]
     Custom,
     #[serde(rename = "favorites")]
@@ -99,7 +98,8 @@ pub enum CategoryType {
     Channels,
     #[serde(rename = "direct_messages")]
     DirectMessages,
-    /// A category type this client does not know.
+    /// A category type this client does not know, or none at all.
+    #[default]
     #[serde(other)]
     Unknown,
 }
