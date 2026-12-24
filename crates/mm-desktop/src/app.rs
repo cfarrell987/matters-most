@@ -3,12 +3,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-use iced::{Element, Task};
+use iced::theme::{Base, Mode};
+use iced::{Element, Task, Theme};
 use mm_core::{ConnState, Intent, Output, SessionState, ViewModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::login::{self, LoginForm};
 use crate::main_view;
+use crate::rich_view::{ImageHandles, safe_link};
 
 pub struct App {
     intents: Option<UnboundedSender<Intent>>,
@@ -23,6 +25,10 @@ pub struct App {
     send_error: Option<String>,
     /// Last window focus state the engine received.
     focused: bool,
+    /// Decoded images as iced handles, kept in step with the view.
+    images: ImageHandles,
+    /// Rich text needs concrete colours, so the app owns the theme.
+    theme: Theme,
 }
 
 #[derive(Clone)]
@@ -42,6 +48,12 @@ pub enum Message {
     DraftSubmit,
     ScrolledToTop,
     LogoutClicked,
+    /// A link in a message; opened in the system browser if its scheme is allowed.
+    LinkClicked(String),
+    /// A `~channel` link in a message.
+    ChannelLinkClicked(String),
+    /// The OS light/dark preference, at start-up and when it changes.
+    SystemTheme(Mode),
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -65,6 +77,9 @@ impl fmt::Debug for Message {
             Message::DraftSubmit => f.write_str("DraftSubmit"),
             Message::ScrolledToTop => f.write_str("ScrolledToTop"),
             Message::LogoutClicked => f.write_str("LogoutClicked"),
+            Message::LinkClicked(s) => f.debug_tuple("LinkClicked").field(s).finish(),
+            Message::ChannelLinkClicked(s) => f.debug_tuple("ChannelLinkClicked").field(s).finish(),
+            Message::SystemTheme(m) => f.debug_tuple("SystemTheme").field(m).finish(),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -97,7 +112,18 @@ impl App {
             load_older_pending: false,
             send_error: None,
             focused: true,
+            images: ImageHandles::default(),
+            theme: Theme::default(Mode::None),
         }
+    }
+
+    /// Start-up: the app plus a query for the OS colour scheme.
+    pub fn boot() -> (App, Task<Message>) {
+        (App::new(), iced::system::theme().map(Message::SystemTheme))
+    }
+
+    pub fn theme(&self) -> Theme {
+        self.theme.clone()
     }
 
     pub fn update(&mut self, m: Message) -> Task<Message> {
@@ -141,6 +167,14 @@ impl App {
                 }
             }
             Message::LogoutClicked => self.send(Intent::Logout),
+            Message::LinkClicked(url) => {
+                // Re-checked here: the allow-list is the last line of defence.
+                if safe_link(&url) {
+                    let _ = opener::open_browser(&url);
+                }
+            }
+            Message::ChannelLinkClicked(name) => self.send(Intent::OpenChannelByName(name)),
+            Message::SystemTheme(mode) => self.theme = Theme::default(mode),
             Message::Noop => {}
         }
         Task::none()
@@ -150,6 +184,9 @@ impl App {
         let old = std::mem::replace(&mut self.view, view);
         self.load_older_pending = false;
         let new = &self.view;
+        if !Arc::ptr_eq(&old.media, &new.media) {
+            self.images.refresh(&new.media);
+        }
         if self.login.server.is_empty()
             && let Some(server) = &new.last_server
         {
@@ -244,6 +281,8 @@ impl App {
                 &self.draft,
                 self.in_flight.is_some(),
                 self.send_error.as_deref(),
+                &self.images,
+                &self.theme,
             ),
         }
     }
@@ -597,6 +636,21 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Intent::SelectTeam(t)) if t == "t1"));
         assert!(matches!(rx.try_recv(), Ok(Intent::OpenChannel(c)) if c == "c2"));
         assert!(matches!(rx.try_recv(), Ok(Intent::Logout)));
+    }
+
+    #[test]
+    fn channel_link_opens_channel_by_name() {
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::ChannelLinkClicked("town-square".into()));
+        assert!(matches!(rx.try_recv(), Ok(Intent::OpenChannelByName(n)) if n == "town-square"));
+    }
+
+    #[test]
+    fn unsafe_link_click_is_ignored() {
+        // Nothing is opened (and nothing panics) for a disallowed scheme.
+        let (mut app, mut rx) = app_with(logged_in_view());
+        let _ = app.update(Message::LinkClicked("javascript:alert(1)".into()));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

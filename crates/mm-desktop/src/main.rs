@@ -2,11 +2,12 @@ mod app;
 mod bridge;
 mod login;
 mod main_view;
+mod rich_view;
 
-use iced::{Subscription, Theme};
+use iced::Subscription;
 use tracing_subscriber::EnvFilter;
 
-use crate::app::App;
+use crate::app::{App, Message};
 use crate::bridge::{engine_subscription, focus_subscription};
 
 fn main() -> iced::Result {
@@ -14,10 +15,16 @@ fn main() -> iced::Result {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    iced::application(App::new, App::update, App::view)
+    iced::application(App::boot, App::update, App::view)
         .title("matters-most")
-        .subscription(|_| Subscription::batch([engine_subscription(), focus_subscription()]))
-        // `None` lets iced pick Light or Dark from the OS color scheme.
-        .theme(|_: &App| None::<Theme>)
+        .subscription(|_| {
+            Subscription::batch([
+                engine_subscription(),
+                focus_subscription(),
+                iced::system::theme_changes().map(Message::SystemTheme),
+            ])
+        })
+        // The app follows the OS colour scheme itself: rich text needs it.
+        .theme(|app: &App| Some(app.theme()))
         .run()
 }

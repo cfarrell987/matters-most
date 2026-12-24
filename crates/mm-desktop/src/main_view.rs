@@ -10,6 +10,7 @@ use mm_core::markdown::Block;
 use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
 
 use crate::app::Message;
+use crate::rich_view::{ImageHandles, post_body};
 
 const TEAM_COLUMN_WIDTH: f32 = 56.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
@@ -145,13 +146,15 @@ pub fn view<'a>(
     draft: &'a str,
     sending: bool,
     send_error: Option<&'a str>,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
 ) -> Element<'a, Message> {
     let body = row![
         teams(vm),
         rule::vertical(1),
         sidebar(vm),
         rule::vertical(1),
-        centre(vm, draft, sending)
+        centre(vm, draft, sending, images, theme)
     ]
     .height(Fill);
 
@@ -253,7 +256,13 @@ fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
         .into()
 }
 
-fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, Message> {
+fn centre<'a>(
+    vm: &'a ViewModel,
+    draft: &'a str,
+    sending: bool,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
+) -> Element<'a, Message> {
     let label = vm
         .open_channel
         .as_deref()
@@ -271,7 +280,7 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     }))
     .padding(10);
 
-    let posts = column(vm.posts.iter().map(post_row))
+    let posts = column(vm.posts.iter().map(|p| post_row(p, vm, images, theme)))
         .spacing(8)
         .padding(10)
         .width(Fill);
@@ -305,8 +314,8 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     .into()
 }
 
-/// Placeholder until rich rendering: paragraph texts joined by spaces.
-fn plain_body(post: &PostItem) -> String {
+/// A system post's text: its paragraphs joined by spaces.
+fn system_text(post: &PostItem) -> String {
     post.body
         .blocks
         .iter()
@@ -320,22 +329,32 @@ fn plain_body(post: &PostItem) -> String {
         .join(" ")
 }
 
-fn post_row(post: &PostItem) -> Element<'_, Message> {
+fn post_row<'a>(
+    post: &'a PostItem,
+    vm: &'a ViewModel,
+    images: &'a ImageHandles,
+    theme: &'a Theme,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = if post.is_system {
+        text(system_text(post))
+            .style(text::secondary)
+            .font(Font {
+                style: FontStyle::Italic,
+                ..Font::DEFAULT
+            })
+            .into()
+    } else {
+        post_body(post, vm, images, theme)
+    };
+    if post.continuation {
+        return body;
+    }
     let author = text(&post.author).font(Font {
         weight: Weight::Bold,
         ..Font::DEFAULT
     });
     let time = text(format_time(post.create_at, &Local)).style(text::secondary);
-    let body = plain_body(post);
-    let message = if post.is_system {
-        text(body).style(text::secondary).font(Font {
-            style: FontStyle::Italic,
-            ..Font::DEFAULT
-        })
-    } else {
-        text(body)
-    };
-    column![row![author, time].spacing(8).align_y(Center), message]
+    column![row![author, time].spacing(8).align_y(Center), body]
         .spacing(2)
         .into()
 }
