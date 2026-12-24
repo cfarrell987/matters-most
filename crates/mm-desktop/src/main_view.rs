@@ -1,6 +1,8 @@
 //! The signed-in screen: teams, channel sidebar, message list, compose and
 //! status line. Also the "Connecting…" placeholder.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
 use iced::widget::text::Wrapping;
@@ -329,38 +331,35 @@ fn centre<'a>(
     }))
     .padding(10);
 
-    let ids: Vec<&str> = vm.posts.iter().map(|p| p.id.as_str()).collect();
-    let rows = plan_ranges(&ids, measured.visible, measured.heights)
+    // Ids are borrowed from the view; a message clones one only when it
+    // fires (`on_hide` takes its message up front).
+    let ids = vm.posts.iter().map(|p| p.id.as_str());
+    let rows = plan_ranges(ids, measured.visible, |id| measured.height(id))
         .into_iter()
         .map(|(slot, range)| match slot {
             Slot::Post(i) => {
                 let post = &vm.posts[i];
+                let id = post.id.as_str();
                 sensor(post_row(post, vm, images, theme))
-                    .key(post.id.clone())
-                    .anticipate(anticipate_for(
-                        ANTICIPATE,
-                        measured.heights.get(&post.id).copied(),
-                    ))
-                    .on_show({
-                        let id = post.id.clone();
-                        move |size| Message::PostShown(id.clone(), size)
-                    })
-                    .on_resize({
-                        let id = post.id.clone();
-                        move |size| Message::PostResized(id.clone(), size)
-                    })
+                    .key_ref(id)
+                    .anticipate(anticipate_for(ANTICIPATE, measured.height(id)))
+                    .on_show(move |size| Message::PostShown(id.to_owned(), size))
+                    .on_resize(move |size| Message::PostResized(id.to_owned(), size))
                     .on_hide(Message::PostHidden(post.id.clone()))
                     .into()
             }
             Slot::Spacer(height) => {
-                let covered: Vec<String> =
-                    ids[range.clone()].iter().map(|id| id.to_string()).collect();
-                let height = height + ROW_SPACING * (covered.len().saturating_sub(1)) as f32;
-                // Keyed apart from post sensors so no state carries over.
+                let first = vm.posts[range.start].id.as_str();
+                let height = height + ROW_SPACING * (range.len().saturating_sub(1)) as f32;
+                // Keyed apart from post sensors (another key type) so no
+                // state carries over.
                 sensor(Space::new().width(Fill).height(Length::Fixed(height)))
-                    .key((covered[0].clone(), ()))
+                    .key(SpacerKey::of(first))
                     .anticipate(anticipate_for(SPACER_ANTICIPATE, Some(height)))
-                    .on_show(move |_| Message::SpacerShown(covered.clone()))
+                    .on_show(move |_| Message::SpacerShown {
+                        first: first.to_owned(),
+                        range: range.clone(),
+                    })
                     .into()
             }
         });
@@ -393,6 +392,19 @@ fn centre<'a>(
     .width(Fill)
     .height(Fill)
     .into()
+}
+
+/// A spacer sensor's key: a hash of the first post it covers, so it needs
+/// no allocation.
+#[derive(Clone, PartialEq)]
+struct SpacerKey(u64);
+
+impl SpacerKey {
+    fn of(first: &str) -> SpacerKey {
+        let mut h = DefaultHasher::new();
+        first.hash(&mut h);
+        SpacerKey(h.finish())
+    }
 }
 
 /// A system post's text: its paragraphs joined by spaces.

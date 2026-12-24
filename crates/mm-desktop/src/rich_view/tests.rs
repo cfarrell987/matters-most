@@ -190,25 +190,94 @@ fn post_body_builds_every_block_kind() {
         media: Default::default(),
         me_username: "alice".into(),
     };
-    let handles = ImageHandles::default();
-    let theme = iced::Theme::Dark;
-    let _ = post_body(&post, &vm, &handles, &theme);
+    let file_key = MediaKey::External("https://i.example/f.png".into());
+    let mut post = post;
+    {
+        let rich = Arc::make_mut(&mut post.body);
+        if let Some(FileItem {
+            image: Some(img), ..
+        }) = rich.files.get_mut(1)
+        {
+            img.key = file_key.clone();
+        }
+    }
+    let kinds: Vec<&str> = post.body.blocks.iter().map(block_kind).collect();
+    for kind in [
+        "heading",
+        "paragraph",
+        "quote",
+        "list",
+        "code",
+        "table",
+        "rule",
+        "image",
+    ] {
+        assert!(kinds.contains(&kind), "the post has no {kind} block");
+    }
+    // Every media state an image can be in: absent, loading, ready (with a
+    // handle) and failed.
+    let states = [
+        vec![],
+        vec![
+            (img_key(&post), MediaState::Loading),
+            (file_key.clone(), MediaState::Loading),
+        ],
+        vec![
+            (img_key(&post), ready(2, 2)),
+            (file_key.clone(), MediaState::Failed),
+        ],
+    ];
+    for theme in [iced::Theme::Dark, iced::Theme::Light] {
+        for media in &states {
+            let vm = mm_core::ViewModel {
+                media: Arc::new(media.iter().cloned().collect()),
+                ..vm.clone()
+            };
+            let mut handles = ImageHandles::default();
+            handles.refresh(&vm.media);
+            // The whole post, then each block on its own.
+            let _ = post_body(&post, &vm, &handles, &theme);
+            for i in 0..post.body.blocks.len() {
+                let mut one = post.clone();
+                Arc::make_mut(&mut one.body).blocks = vec![post.body.blocks[i].clone()];
+                let _ = post_body(&one, &vm, &handles, &theme);
+            }
+        }
+    }
+}
+
+fn img_key(post: &mm_core::PostItem) -> MediaKey {
+    post.body.images[0].key.clone()
+}
+
+/// A name for each top-level block kind, so the smoke test can say which
+/// kinds its post covers.
+fn block_kind(b: &Block) -> &'static str {
+    match b {
+        Block::Heading { .. } => "heading",
+        Block::Paragraph(_) => "paragraph",
+        Block::Quote(_) => "quote",
+        Block::List { .. } => "list",
+        Block::Code { .. } => "code",
+        Block::Table { .. } => "table",
+        Block::Rule => "rule",
+        Block::Image { .. } => "image",
+    }
 }
 
 #[test]
 fn token_colors_contrast_with_the_code_background() {
-    use TokenClass::*;
     for theme in [Theme::Light, Theme::Dark] {
         let p = theme.extended_palette();
         for class in [
-            Keyword,
-            String,
-            Comment,
-            Number,
-            Type,
-            Function,
-            Punctuation,
-            Plain,
+            TokenClass::Keyword,
+            TokenClass::String,
+            TokenClass::Comment,
+            TokenClass::Number,
+            TokenClass::Type,
+            TokenClass::Function,
+            TokenClass::Punctuation,
+            TokenClass::Plain,
         ] {
             let ratio = contrast(token_color(class, p), p.background.weak.color);
             assert!(ratio >= 3.0, "{theme:?} {class:?}: {ratio:.2}");

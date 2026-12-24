@@ -43,10 +43,13 @@ fn main() -> iced::Result {
                 engine_subscription(),
                 focus_subscription(),
                 iced::system::theme_changes().map(Message::SystemTheme),
+                iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
                 media_tick,
             ])
         })
         // The app follows the OS colour scheme itself: rich text needs it.
-        .theme(|app: &App| Some(app.theme()))
+        // Until the scheme is reported, `None` lets iced paint the first
+        // frame in the scheme it read from the OS before opening the window.
+        .theme(|app: &App| app.theme())
         .run()
 }

@@ -6,11 +6,20 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use crate::app::Height;
+
 /// The sensor-reported state the list is planned from.
 #[derive(Clone, Copy)]
 pub struct Measured<'a> {
     pub visible: &'a HashSet<String>,
-    pub heights: &'a HashMap<String, f32>,
+    pub heights: &'a HashMap<String, Height>,
+}
+
+impl Measured<'_> {
+    /// The last measured height of a post, if it is still current.
+    pub fn height(&self, id: &str) -> Option<f32> {
+        self.heights.get(id).map(|h| h.px)
+    }
 }
 
 /// How close (px) a sensor's widget must be to the viewport to count as shown.
@@ -36,32 +45,21 @@ pub enum Slot {
     Spacer(f32),
 }
 
-/// The slots alone; the view uses [`plan_ranges`], which also says which
-/// posts a spacer covers.
-#[cfg(test)]
-pub fn plan_rows(
-    ids: &[&str],
+/// The slots for the posts `ids`, each with the range of post indices it
+/// stands for. `height` gives a post's last measured height, if any.
+pub fn plan_ranges<'s>(
+    ids: impl IntoIterator<Item = &'s str>,
     visible: &HashSet<String>,
-    heights: &HashMap<String, f32>,
-) -> Vec<Slot> {
-    plan_ranges(ids, visible, heights)
-        .into_iter()
-        .map(|(slot, _)| slot)
-        .collect()
-}
-
-/// Like [`plan_rows`], with the range of post indices each slot stands for.
-pub fn plan_ranges(
-    ids: &[&str],
-    visible: &HashSet<String>,
-    heights: &HashMap<String, f32>,
+    height: impl Fn(&str) -> Option<f32>,
 ) -> Vec<(Slot, Range<usize>)> {
     let mut out = Vec::new();
+    let mut len = 0;
     // The open run of collapsed posts: first index and summed height.
     let mut run: Option<(usize, f32)> = None;
-    for (i, id) in ids.iter().enumerate() {
-        let collapsed = match heights.get(*id) {
-            Some(h) if !visible.contains(*id) => Some(*h),
+    for (i, id) in ids.into_iter().enumerate() {
+        len = i + 1;
+        let collapsed = match height(id) {
+            Some(h) if !visible.contains(id) => Some(h),
             _ => None,
         };
         match collapsed {
@@ -86,7 +84,7 @@ pub fn plan_ranges(
         }
     }
     if let Some((start, sum)) = run {
-        out.push((Slot::Spacer(sum), start..ids.len()));
+        out.push((Slot::Spacer(sum), start..len));
     }
     out
 }
@@ -99,11 +97,42 @@ mod tests {
         (0..n).map(|i| format!("p{i}")).collect()
     }
 
+    fn plan_with_ranges(
+        names: &[String],
+        visible: &[usize],
+        measured: &[usize],
+        h: f32,
+    ) -> Vec<(Slot, Range<usize>)> {
+        let visible: HashSet<String> = visible.iter().map(|i| names[*i].clone()).collect();
+        let heights: HashMap<String, f32> =
+            measured.iter().map(|i| (names[*i].clone(), h)).collect();
+        plan_ranges(names.iter().map(String::as_str), &visible, |id| {
+            heights.get(id).copied()
+        })
+    }
+
     fn plan(names: &[String], visible: &[usize], measured: &[usize], h: f32) -> Vec<Slot> {
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let visible = visible.iter().map(|i| names[*i].clone()).collect();
-        let heights = measured.iter().map(|i| (names[*i].clone(), h)).collect();
-        plan_rows(&refs, &visible, &heights)
+        plan_with_ranges(names, visible, measured, h)
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    #[test]
+    fn spacer_runs_use_ranges() {
+        let names = ids(6);
+        // p2 visible, p4 unmeasured, the rest measured and hidden.
+        let plan = plan_with_ranges(&names, &[2], &[0, 1, 2, 3, 5], 50.0);
+        assert_eq!(
+            plan,
+            [
+                (Slot::Spacer(100.0), 0..2),
+                (Slot::Post(2), 2..3),
+                (Slot::Spacer(50.0), 3..4),
+                (Slot::Post(4), 4..5),
+                (Slot::Spacer(50.0), 5..6),
+            ]
+        );
     }
 
     #[test]
@@ -152,9 +181,8 @@ mod tests {
     #[test]
     fn long_runs_are_cut_and_cover_every_post() {
         let names = ids(30);
-        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        let heights = names.iter().map(|n| (n.clone(), 100.0)).collect();
-        let ranges = plan_ranges(&refs, &HashSet::new(), &heights);
+        let all: Vec<usize> = (0..30).collect();
+        let ranges = plan_with_ranges(&names, &[], &all, 100.0);
         assert!(ranges.len() > 1);
         let mut next = 0;
         for (slot, range) in &ranges {

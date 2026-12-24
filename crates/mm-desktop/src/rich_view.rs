@@ -157,7 +157,7 @@ fn luminance(c: Color) -> f32 {
 }
 
 /// WCAG contrast ratio of two opaque colours.
-pub fn contrast(a: Color, b: Color) -> f32 {
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
