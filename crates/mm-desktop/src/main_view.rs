@@ -1,30 +1,39 @@
 //! The signed-in screen: teams, channel sidebar, message list, compose and
-//! status line. Also the "Connecting…" placeholder.
+//! status line. Also the "Connecting…" placeholder. The thread pane and the
+//! Threads view have their own modules.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, row, rule, scrollable, sensor, stack, text, text_input,
+    Space, button, column, container, hover, row, rule, scrollable, sensor, stack, text, text_input,
 };
-use iced::{Center, Color, Element, Fill, Font, Length, Right, Theme, Top};
+use iced::{Center, Color, Element, Fill, Font, Length, Right, Size, Theme, Top};
 use mm_api::ChannelType;
 use mm_core::markdown::Block;
-use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
+use mm_core::{
+    ChannelItem, ConnState, PostItem, Presence, ReplyContext, ReplyMode, SidebarSection, TeamItem,
+    ThreadSummary, ViewModel,
+};
 
 use crate::app::Message;
 use crate::rich_view::{ImageHandles, post_body};
+use crate::thread_view::{self, mode_caption, reply_label, summary_text, thread_target};
+use crate::threads_list;
 use crate::virtual_list::{MEASURE_ANTICIPATE, Measured, Slot, anticipate_for, plan_ranges};
 
 const TEAM_COLUMN_WIDTH: f32 = 64.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
+/// Width of the columns left of the channel list, with their dividers.
+pub const FIXED_COLUMNS: f32 = TEAM_COLUMN_WIDTH + 1.0 + SIDEBAR_WIDTH + 1.0;
 /// Within this relative distance of the top, scrolling asks for older posts.
 const TOP_THRESHOLD: f32 = 0.02;
 /// Gap between message rows; a spacer for several posts adds back the gaps
 /// it swallowed.
-const ROW_SPACING: f32 = 8.0;
+pub const ROW_SPACING: f32 = 8.0;
 /// A post counts as visible this far outside the viewport, so media loads
 /// and rows expand before they scroll into sight.
 const ANTICIPATE: f32 = 600.0;
@@ -106,14 +115,14 @@ fn kind_glyph(kind: &ChannelType) -> &'static str {
     }
 }
 
-fn bold() -> Font {
+pub fn bold() -> Font {
     Font {
         weight: Weight::Bold,
         ..Font::DEFAULT
     }
 }
 
-fn pill<'a>(label: String) -> Element<'a, Message> {
+pub fn pill<'a>(label: String) -> Element<'a, Message> {
     container(
         text(label)
             .size(12)
@@ -173,25 +182,44 @@ pub fn connecting<'a>(error: Option<&'a str>) -> Element<'a, Message> {
     container(col).center(Fill).into()
 }
 
-pub fn view<'a>(
-    vm: &'a ViewModel,
-    draft: &'a str,
-    sending: bool,
-    send_error: Option<&'a str>,
-    images: &'a ImageHandles,
-    theme: &'a Theme,
-    measured: Measured<'a>,
-) -> Element<'a, Message> {
-    let body = row![
+/// What the signed-in screen is drawn from.
+pub struct Screen<'a> {
+    pub vm: &'a ViewModel,
+    pub draft: &'a str,
+    pub sending: bool,
+    pub send_error: Option<&'a str>,
+    pub thread_draft: &'a str,
+    /// A reply is being sent.
+    pub replying: bool,
+    pub images: &'a ImageHandles,
+    pub theme: &'a Theme,
+    /// The channel list's sensor state.
+    pub list: Measured<'a>,
+    /// The thread pane's sensor state.
+    pub thread_list: Measured<'a>,
+}
+
+pub fn view(screen: Screen<'_>) -> Element<'_, Message> {
+    let vm = screen.vm;
+    let main = match &vm.threads_view {
+        Some(threads) => threads_list::view(threads, vm),
+        None => centre(&screen),
+    };
+    let mut body = row![
         teams(vm),
         rule::vertical(1),
         sidebar(vm),
         rule::vertical(1),
-        centre(vm, draft, sending, images, theme, measured)
+        main
     ]
     .height(Fill);
+    if let Some(pane) = &vm.thread_pane {
+        body = body
+            .push(rule::vertical(1))
+            .push(thread_view::view(pane, &screen));
+    }
 
-    column![body, rule::horizontal(1), footer(vm, send_error)].into()
+    column![body, rule::horizontal(1), footer(vm, screen.send_error)].into()
 }
 
 fn team_button<'a>(vm: &'a ViewModel, team: &'a TeamItem) -> Element<'a, Message> {
@@ -239,7 +267,7 @@ fn teams(vm: &ViewModel) -> Element<'_, Message> {
 }
 
 fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, Message> {
-    let open = vm.open_channel.as_deref() == Some(channel.id.as_str());
+    let open = vm.threads_view.is_none() && vm.open_channel.as_deref() == Some(channel.id.as_str());
     let prefix: Element<'a, Message> = if channel.kind == ChannelType::Direct {
         presence_dot(channel.presence)
     } else {
@@ -282,8 +310,64 @@ fn rows<'a>(vm: &'a ViewModel, section: &'a SidebarSection) -> Vec<Element<'a, M
         .collect()
 }
 
+/// The Threads entry above the first section: Collapsed mode with an inbox.
+fn threads_entry(vm: &ViewModel) -> Option<Element<'_, Message>> {
+    let entry = vm.threads_entry.as_ref()?;
+    let mut label = text("Threads").wrapping(Wrapping::None).width(Fill);
+    if entry.unread {
+        label = label.font(bold());
+    }
+    let mut content = row![text("≡").width(Length::Fixed(14.0)), label]
+        .spacing(6)
+        .align_y(Center);
+    if let Some(p) = mention_pill_text(entry.mentions) {
+        content = content.push(pill(p));
+    }
+    Some(
+        button(content)
+            .width(Fill)
+            .style(if entry.selected {
+                button::primary
+            } else {
+                button::text
+            })
+            .on_press(Message::ShowThreads)
+            .into(),
+    )
+}
+
+/// The footer's "Threads: Collapsed | Inline" toggle and where the choice
+/// is saved.
+fn mode_toggle(vm: &ViewModel) -> Element<'_, Message> {
+    let option = |label: &'static str, mode: ReplyMode| {
+        button(text(label).size(13))
+            .padding([2, 8])
+            .style(if vm.reply_mode == mode {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .on_press(Message::SetReplyMode(mode))
+    };
+    column![
+        row![
+            text("Threads:").size(13),
+            option("Collapsed", ReplyMode::Collapsed),
+            option("Inline", ReplyMode::Inline)
+        ]
+        .spacing(4)
+        .align_y(Center),
+        text(mode_caption(vm.reply_mode_scope))
+            .size(11)
+            .style(text::secondary)
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
     let mut list = column![].spacing(2).padding(6);
+    list = list.extend(threads_entry(vm));
     for section in &vm.sections {
         list = list.push(
             button(text(section_header_text(section)).size(12).font(bold()))
@@ -300,20 +384,93 @@ fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
         .style(button::secondary)
         .on_press(Message::LogoutClicked);
 
-    container(column![list, container(sign_out).padding(8)])
+    let footer = column![mode_toggle(vm), sign_out].spacing(8);
+    container(column![list, container(footer).padding(8)])
         .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Fill)
         .into()
 }
 
-fn centre<'a>(
-    vm: &'a ViewModel,
-    draft: &'a str,
-    sending: bool,
-    images: &'a ImageHandles,
-    theme: &'a Theme,
+/// The messages one list's sensors send.
+pub struct ListMessages {
+    pub shown: fn(String, Size) -> Message,
+    pub measured: fn(String, Size) -> Message,
+    pub resized: fn(String, Size) -> Message,
+    pub hidden: fn(String) -> Message,
+    pub spacer: fn(String, Range<usize>) -> Message,
+}
+
+const CHANNEL_LIST: ListMessages = ListMessages {
+    shown: Message::PostShown,
+    measured: Message::PostMeasured,
+    resized: Message::PostResized,
+    hidden: Message::PostHidden,
+    spacer: channel_spacer,
+};
+
+fn channel_spacer(first: String, range: Range<usize>) -> Message {
+    Message::SpacerShown { first, range }
+}
+
+/// The rows of a virtual list over `posts`, which start at index `offset`
+/// of the list's posts: posts in full or wrapped in sensors, measured
+/// hidden runs as spacers (see [`plan_ranges`]).
+pub fn virtual_rows<'a>(
+    posts: &'a [PostItem],
+    offset: usize,
     measured: Measured<'a>,
-) -> Element<'a, Message> {
+    messages: &'static ListMessages,
+    row: impl Fn(&'a PostItem) -> Element<'a, Message>,
+) -> Vec<Element<'a, Message>> {
+    // Ids are borrowed from the view; a message clones one only when it
+    // fires (`on_hide` takes its message up front).
+    let ids = posts.iter().map(|p| p.id.as_str());
+    plan_ranges(ids, measured.visible, |id| measured.height(id))
+        .into_iter()
+        .map(|(slot, range)| match slot {
+            Slot::Post(i) => {
+                let post = &posts[i];
+                let id = post.id.as_str();
+                let shown = sensor(row(post))
+                    .key_ref(id)
+                    .anticipate(anticipate_for(ANTICIPATE, measured.reach(id)))
+                    .on_show(move |size| (messages.shown)(id.to_owned(), size))
+                    .on_resize(move |size| (messages.resized)(id.to_owned(), size))
+                    .on_hide((messages.hidden)(post.id.clone()));
+                if measured.needs_measure(id) {
+                    // Reports the size from anywhere, for the inner sensor's
+                    // anticipation. Gone once measured: its own key type
+                    // gives the inner sensor fresh state then, so it checks
+                    // again with the full height.
+                    sensor(shown)
+                        .key(MeasureKey::of(id))
+                        .anticipate(MEASURE_ANTICIPATE)
+                        .on_show(move |size| (messages.measured)(id.to_owned(), size))
+                        .into()
+                } else {
+                    shown.into()
+                }
+            }
+            Slot::Spacer(height) => {
+                let first = posts[range.start].id.as_str();
+                let height = height + ROW_SPACING * (range.len().saturating_sub(1)) as f32;
+                let range = range.start + offset..range.end + offset;
+                // Keyed apart from post sensors (another key type) so no
+                // state carries over.
+                sensor(Space::new().width(Fill).height(Length::Fixed(height)))
+                    .key(SpacerKey::of(first))
+                    .anticipate(anticipate_for(SPACER_ANTICIPATE, Some(height)))
+                    .on_show(move |_| (messages.spacer)(first.to_owned(), range.clone()))
+                    .into()
+            }
+        })
+        .collect()
+}
+
+fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
+    let Screen {
+        vm, images, theme, ..
+    } = *screen;
     let label = vm
         .open_channel
         .as_deref()
@@ -325,56 +482,11 @@ fn centre<'a>(
         })
         .map(|c| c.label.as_str())
         .unwrap_or("");
-    let header = container(text(label).size(18).font(Font {
-        weight: Weight::Bold,
-        ..Font::DEFAULT
-    }))
-    .padding(10);
+    let header = container(text(label).size(18).font(bold())).padding(10);
 
-    // Ids are borrowed from the view; a message clones one only when it
-    // fires (`on_hide` takes its message up front).
-    let ids = vm.posts.iter().map(|p| p.id.as_str());
-    let rows = plan_ranges(ids, measured.visible, |id| measured.height(id))
-        .into_iter()
-        .map(|(slot, range)| match slot {
-            Slot::Post(i) => {
-                let post = &vm.posts[i];
-                let id = post.id.as_str();
-                let shown = sensor(post_row(post, vm, images, theme))
-                    .key_ref(id)
-                    .anticipate(anticipate_for(ANTICIPATE, measured.reach(id)))
-                    .on_show(move |size| Message::PostShown(id.to_owned(), size))
-                    .on_resize(move |size| Message::PostResized(id.to_owned(), size))
-                    .on_hide(Message::PostHidden(post.id.clone()));
-                if measured.needs_measure(id) {
-                    // Reports the size from anywhere, for the inner sensor's
-                    // anticipation. Gone once measured: its own key type
-                    // gives the inner sensor fresh state then, so it checks
-                    // again with the full height.
-                    sensor(shown)
-                        .key(MeasureKey::of(id))
-                        .anticipate(MEASURE_ANTICIPATE)
-                        .on_show(move |size| Message::PostMeasured(id.to_owned(), size))
-                        .into()
-                } else {
-                    shown.into()
-                }
-            }
-            Slot::Spacer(height) => {
-                let first = vm.posts[range.start].id.as_str();
-                let height = height + ROW_SPACING * (range.len().saturating_sub(1)) as f32;
-                // Keyed apart from post sensors (another key type) so no
-                // state carries over.
-                sensor(Space::new().width(Fill).height(Length::Fixed(height)))
-                    .key(SpacerKey::of(first))
-                    .anticipate(anticipate_for(SPACER_ANTICIPATE, Some(height)))
-                    .on_show(move |_| Message::SpacerShown {
-                        first: first.to_owned(),
-                        range: range.clone(),
-                    })
-                    .into()
-            }
-        });
+    let rows = virtual_rows(&vm.posts, 0, screen.list, &CHANNEL_LIST, |post| {
+        post_row(post, vm, images, theme, true)
+    });
     let posts = column(rows).spacing(ROW_SPACING).padding(10).width(Fill);
     let list = scrollable(posts)
         .anchor_bottom()
@@ -388,11 +500,11 @@ fn centre<'a>(
             }
         });
 
-    let mut compose = text_input("Write a message…", draft);
+    let mut compose = text_input("Write a message…", screen.draft);
     if vm.open_channel.is_some() {
         compose = compose
             .on_input(Message::DraftChanged)
-            .on_submit_maybe((!sending).then_some(Message::DraftSubmit));
+            .on_submit_maybe((!screen.sending).then_some(Message::DraftSubmit));
     }
 
     column![
@@ -448,11 +560,47 @@ fn system_text(post: &PostItem) -> String {
         .join(" ")
 }
 
-fn post_row<'a>(
+/// Collapsed mode: the reply count and participants under a root. Bold
+/// with a mention pill when unread; a click opens the thread.
+fn summary_line<'a>(post: &'a PostItem, summary: &ThreadSummary) -> Element<'a, Message> {
+    let mut label = text(summary_text(summary))
+        .size(13)
+        .style(|theme: &Theme| text::Style {
+            color: Some(theme.extended_palette().primary.base.color),
+        });
+    if summary.unread {
+        label = label.font(bold());
+    }
+    let mut content = row![label].spacing(6).align_y(Center);
+    if let Some(p) = mention_pill_text(summary.mentions) {
+        content = content.push(pill(p));
+    }
+    button(content)
+        .padding(0)
+        .style(button::text)
+        .on_press(Message::OpenThread(post.id.clone()))
+        .into()
+}
+
+/// Inline mode: what a reply answers, above its body; a click opens the
+/// thread.
+fn reply_line(context: &ReplyContext) -> Element<'_, Message> {
+    button(text(reply_label(context)).size(12).style(text::secondary))
+        .padding(0)
+        .style(button::text)
+        .on_press(Message::OpenThread(context.root_id.clone()))
+        .into()
+}
+
+/// A post's row. In the channel list (`in_channel`) it also shows its
+/// reply label or thread summary, and a Reply button while hovered; the
+/// thread pane shows the post alone.
+pub fn post_row<'a>(
     post: &'a PostItem,
     vm: &'a ViewModel,
     images: &'a ImageHandles,
     theme: &'a Theme,
+    in_channel: bool,
 ) -> Element<'a, Message> {
     let body: Element<'a, Message> = if post.is_system {
         text(system_text(post))
@@ -465,17 +613,27 @@ fn post_row<'a>(
     } else {
         post_body(post, vm, images, theme)
     };
-    if post.continuation {
-        return body;
+    let mut col = column![].spacing(2).width(Fill);
+    if !post.continuation {
+        let author = text(&post.author).font(bold());
+        let time = text(format_time(post.create_at, &Local)).style(text::secondary);
+        col = col.push(row![author, time].spacing(8).align_y(Center));
     }
-    let author = text(&post.author).font(Font {
-        weight: Weight::Bold,
-        ..Font::DEFAULT
-    });
-    let time = text(format_time(post.create_at, &Local)).style(text::secondary);
-    column![row![author, time].spacing(8).align_y(Center), body]
-        .spacing(2)
-        .into()
+    if !in_channel {
+        return col.push(body).into();
+    }
+    col = col
+        .extend(post.reply_to.as_ref().map(reply_line))
+        .push(body)
+        .extend(post.thread.as_ref().map(|s| summary_line(post, s)));
+    if post.is_system {
+        return col.into();
+    }
+    let reply = button(text("Reply").size(12))
+        .padding([2, 8])
+        .style(button::secondary)
+        .on_press(Message::OpenThread(thread_target(post).to_string()));
+    hover(col, container(reply).width(Fill).align_x(Right))
 }
 
 fn footer<'a>(vm: &'a ViewModel, send_error: Option<&'a str>) -> Element<'a, Message> {
@@ -587,7 +745,7 @@ mod tests {
             error: None,
             media: Default::default(),
             me_username: String::new(),
-            reply_mode: mm_core::ReplyMode::Inline,
+            reply_mode: ReplyMode::Inline,
             reply_mode_scope: mm_core::ModeScope::ThisApp,
             thread_pane: None,
             threads_view: None,

@@ -1,12 +1,182 @@
-//! Which posts of the open channel render in full and which collapse into
-//! spacers. A post renders in full when it is visible or has never been
-//! shown; consecutive posts that are neither collapse into spacers of
-//! their summed height.
+//! Which posts of a list render in full and which collapse into spacers. A
+//! post renders in full when it is visible or has never been shown;
+//! consecutive posts that are neither collapse into spacers of their summed
+//! height. The channel list and the thread pane each keep a [`ListState`].
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
-use crate::app::Height;
+use mm_core::{MediaKey, MediaState, PostItem, RichPost};
+
+/// A post's last measured height and the body it was measured with.
+///
+/// A hidden post whose size may have changed since (an edit, an image that
+/// loaded, a new list width) is marked `stale` but keeps its height: the
+/// list goes on using it for spacers, so far-away posts stay collapsed and
+/// nothing below the viewport jumps. A spacer coming near drops the heights
+/// it stands for, and the posts are measured afresh.
+pub struct Height {
+    pub px: f32,
+    pub stale: bool,
+    body: Arc<RichPost>,
+}
+
+impl Height {
+    fn new(px: f32, post: &PostItem) -> Height {
+        Height {
+            px,
+            stale: false,
+            body: post.body.clone(),
+        }
+    }
+}
+
+/// Whether any of `keys` became `Ready` (or `Ready` at another size)
+/// between `old` and `new`: the post's images then take their real size.
+/// A key going from `Ready` to absent (evicted) does not count: a post is
+/// only shown again after re-fetching it, at the same size.
+fn became_ready(
+    keys: &[MediaKey],
+    old: &HashMap<MediaKey, MediaState>,
+    new: &HashMap<MediaKey, MediaState>,
+) -> bool {
+    keys.iter().any(|key| match (old.get(key), new.get(key)) {
+        (Some(MediaState::Ready(a)), Some(MediaState::Ready(b))) => {
+            (a.width, a.height) != (b.width, b.height)
+        }
+        (_, Some(MediaState::Ready(_))) => true,
+        _ => false,
+    })
+}
+
+/// What the sensors of one list reported.
+#[derive(Default)]
+pub struct ListState {
+    /// Posts near the viewport.
+    pub visible: HashSet<String>,
+    /// Last measured height of each post that has been on screen.
+    pub heights: HashMap<String, Height>,
+    /// Sizes of posts reported by their measuring sensors, not shown yet:
+    /// their showing sensors anticipate that far.
+    pub pending: HashMap<String, f32>,
+}
+
+impl ListState {
+    pub fn measured(&self) -> Measured<'_> {
+        Measured {
+            visible: &self.visible,
+            heights: &self.heights,
+            pending: &self.pending,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.visible.clear();
+        self.heights.clear();
+        self.pending.clear();
+    }
+
+    /// Stores a post's measured height against its current body. A report
+    /// for a post not in `posts` is stale and dropped.
+    pub fn record<'p>(&mut self, posts: impl IntoIterator<Item = &'p PostItem>, id: &str, px: f32) {
+        if let Some(post) = posts.into_iter().find(|p| p.id == id) {
+            self.pending.remove(id);
+            self.heights.insert(post.id.clone(), Height::new(px, post));
+        }
+    }
+
+    /// An unmeasured post's size, for its showing sensor's anticipation.
+    pub fn measure<'p>(
+        &mut self,
+        mut posts: impl Iterator<Item = &'p PostItem>,
+        id: String,
+        px: f32,
+    ) {
+        if !self.heights.contains_key(&id) && posts.any(|p| p.id == id) {
+            self.pending.insert(id, px);
+        }
+    }
+
+    /// A spacer standing for `range` of `posts` came near: its posts render
+    /// in full again. `first` is the id at its start, in case posts were
+    /// added in front since it was planned.
+    pub fn spacer_shown<'p>(
+        &mut self,
+        posts: impl Iterator<Item = &'p PostItem> + Clone,
+        first: &str,
+        range: Range<usize>,
+    ) {
+        let start = if posts
+            .clone()
+            .nth(range.start)
+            .is_some_and(|p| p.id == first)
+        {
+            Some(range.start)
+        } else {
+            posts.clone().position(|p| p.id == first)
+        };
+        if let Some(start) = start {
+            for post in posts.skip(start).take(range.len()) {
+                self.heights.remove(&post.id);
+            }
+        }
+    }
+
+    /// The list's width changed: every post re-wraps. Visible ones report
+    /// their new size themselves (`on_resize`); hidden ones keep the old
+    /// height, marked stale, until measured again.
+    pub fn width_changed(&mut self) {
+        for (id, height) in &mut self.heights {
+            if !self.visible.contains(id) {
+                height.stale = true;
+            }
+        }
+    }
+
+    /// After a view of the same list: marks the heights of hidden posts that
+    /// were edited, or whose images became ready, as stale (see [`Height`]).
+    /// Visible posts need nothing: their sensors report any new size.
+    /// Returns the absent media of visible posts that were edited, to be
+    /// asked for at once, so an image edited in loads while on screen.
+    pub fn invalidate<'p>(
+        &mut self,
+        posts: impl IntoIterator<Item = &'p PostItem>,
+        old_media: &Arc<HashMap<MediaKey, MediaState>>,
+        media: &Arc<HashMap<MediaKey, MediaState>>,
+    ) -> Vec<MediaKey> {
+        let mut wanted = Vec::new();
+        if self.heights.is_empty() {
+            return wanted;
+        }
+        let media_changed = !Arc::ptr_eq(old_media, media);
+        for post in posts {
+            let Some(height) = self.heights.get_mut(&post.id) else {
+                continue;
+            };
+            let body_changed = !Arc::ptr_eq(&height.body, &post.body);
+            let visible = self.visible.contains(&post.id);
+            if body_changed {
+                height.body = post.body.clone();
+                if visible {
+                    wanted.extend(
+                        post.body
+                            .media
+                            .iter()
+                            .filter(|k| !media.contains_key(*k))
+                            .cloned(),
+                    );
+                } else {
+                    height.stale = true;
+                }
+            } else if !visible && media_changed && became_ready(&post.body.media, old_media, media)
+            {
+                height.stale = true;
+            }
+        }
+        wanted
+    }
+}
 
 /// The sensor-reported state the list is planned from.
 #[derive(Clone, Copy)]

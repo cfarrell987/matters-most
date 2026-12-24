@@ -35,6 +35,9 @@ pub struct ReplyContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadPane {
     pub root_id: String,
+    /// The root's channel, where replies are sent; `None` until the root
+    /// is loaded.
+    pub channel_id: Option<String>,
     pub channel_label: String,
     /// `None` until the root is loaded.
     pub root: Option<PostItem>,
@@ -134,6 +137,7 @@ pub(super) fn thread_pane(store: &Store) -> Option<ThreadPane> {
     }
     Some(ThreadPane {
         root_id: root_id.to_string(),
+        channel_id: root.map(|r| r.channel_id.clone()),
         channel_label: channel_label_of(store, root),
         root: root.and_then(|r| post_item(store, r, false)),
         replies,

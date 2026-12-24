@@ -3,6 +3,8 @@ mod bridge;
 mod login;
 mod main_view;
 mod rich_view;
+mod thread_view;
+mod threads_list;
 mod virtual_list;
 
 use std::time::Duration;

@@ -572,6 +572,7 @@ mod tests {
         let pane = view_for(&store).thread_pane.unwrap();
         assert!(pane.loading);
         assert_eq!(pane.channel_label, "Town Square");
+        assert_eq!(pane.channel_id.as_deref(), Some("c1"));
         assert_eq!(pane.root.unwrap().id, "r");
 
         store.merge_thread(
