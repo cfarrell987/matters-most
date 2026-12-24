@@ -24,15 +24,43 @@ const MAX_FETCHES: usize = 4;
 /// Decodes running at once. A full decode may allocate up to
 /// `DecodeLimits::DEFAULT.fallback_alloc`, so this bounds decode memory.
 const MAX_DECODES: usize = 1;
-/// Decode box for pictures: 400 x 300 logical px at 2x.
-const PICTURE_BOX: (u32, u32) = (800, 600);
-const EMOJI_BOX: (u32, u32) = (64, 64);
+/// Display box of a picture, in logical px; decoded at the window's scale.
+const PICTURE_BOX: (f32, f32) = (400.0, 300.0);
+/// Display box of a custom emoji, in logical px.
+const EMOJI_BOX: f32 = 32.0;
+/// Scale assumed until the desktop reports the window's.
+const DEFAULT_SCALE: f32 = 2.0;
+/// Scales outside this range are clamped to it.
+const SCALE_RANGE: (f32, f32) = (1.0, 3.0);
 /// How often stale images are swept out.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// A finished fetch: the session generation it was started in, the key and
 /// the decoded image or why it failed.
 pub(super) type Done = (u64, MediaKey, Result<Image, String>);
+
+/// Decode boxes in physical px, for one display scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Boxes {
+    picture: (u32, u32),
+    emoji: (u32, u32),
+}
+
+impl Boxes {
+    /// The boxes at `scale` (clamped to `SCALE_RANGE`), rounded up.
+    pub(super) fn at(scale: f32) -> Boxes {
+        let scale = if scale.is_finite() {
+            scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+        } else {
+            DEFAULT_SCALE
+        };
+        let px = |logical: f32| (logical * scale).ceil() as u32;
+        Boxes {
+            picture: (px(PICTURE_BOX.0), px(PICTURE_BOX.1)),
+            emoji: (px(EMOJI_BOX), px(EMOJI_BOX)),
+        }
+    }
+}
 
 /// What the engine loop hears from `Media::next`.
 pub(super) enum MediaEvent {
@@ -64,8 +92,12 @@ pub(super) struct Media {
     /// handles) still share the dropped buffers until the app applies the
     /// next view, so trimming then would release nothing.
     trim_pending: bool,
-    /// `heap::trim`; replaceable in tests.
+    /// `heap::trim`, run on a blocking thread; replaceable in tests.
     trim: fn(),
+    /// Decode boxes for new fetches. A scale change leaves images already
+    /// decoded as they are: they still display at the right size, and the
+    /// stale sweep or LRU replaces them in time.
+    boxes: Boxes,
 }
 
 impl Media {
@@ -88,7 +120,13 @@ impl Media {
             sweeps,
             trim_pending: false,
             trim: heap::trim,
+            boxes: Boxes::at(DEFAULT_SCALE),
         }
+    }
+
+    /// The window's display scale: later decodes fit its physical pixels.
+    pub(super) fn set_scale(&mut self, scale: f32) {
+        self.boxes = Boxes::at(scale);
     }
 
     /// Whether the session of now is still the current one.
@@ -138,7 +176,7 @@ impl Media {
     pub(super) fn handle(&mut self, event: MediaEvent) {
         match event {
             MediaEvent::Done(done) => self.done(done),
-            MediaEvent::Sweep => self.on_tick(now()),
+            MediaEvent::Sweep => drop(self.on_tick(now())),
         }
     }
 
@@ -154,15 +192,18 @@ impl Media {
     /// if any went, leaves their memory for the next tick. The engine loop
     /// sends a view afterwards only if it changed, so a tick that evicts
     /// nothing sends none.
-    fn on_tick(&mut self, now: std::time::Instant) {
-        if std::mem::take(&mut self.trim_pending) {
-            (self.trim)();
-        }
+    ///
+    /// The trim walks the whole heap, so it runs on a blocking thread, not
+    /// the engine task; its handle is returned for tests.
+    fn on_tick(&mut self, now: std::time::Instant) -> Option<tokio::task::JoinHandle<()>> {
+        let trim =
+            std::mem::take(&mut self.trim_pending).then(|| tokio::task::spawn_blocking(self.trim));
         let evicted = self.cache.sweep(now);
         if evicted > 0 {
             tracing::debug!(evicted, "stale media swept");
             self.trim_pending = true;
         }
+        trim
     }
 }
 
@@ -200,6 +241,7 @@ impl Engine {
             return;
         };
         let media = &mut self.media;
+        let boxes = media.boxes;
         for key in media.cache.wanted(keys, now()) {
             let client = client.clone();
             let fetcher = media.fetcher.clone();
@@ -208,7 +250,7 @@ impl Engine {
             let is_current = media.is_current();
             let task_key = key.clone();
             media.spawn_load(key, async move {
-                let fetch = fetch(&client, fetcher.as_ref(), &task_key);
+                let fetch = fetch(&client, fetcher.as_ref(), &task_key, boxes);
                 load(fetch, &fetches, &decodes, is_current).await
             });
         }
@@ -284,17 +326,18 @@ where
         .map_err(|e| e.to_string())?
 }
 
-/// Fetches `key`'s bytes through the right client, with its display box.
+/// Fetches `key`'s bytes through the right client, with its decode box.
 async fn fetch(
     client: &Client,
     fetcher: Option<&ExternalFetcher>,
     key: &MediaKey,
+    boxes: Boxes,
 ) -> Result<(Vec<u8>, (u32, u32)), String> {
     let (bytes, (max_w, max_h)) = match key {
-        MediaKey::FilePreview(id) => (client.file_preview(id).await, PICTURE_BOX),
-        MediaKey::Emoji(id) => (client.emoji_image(id).await, EMOJI_BOX),
+        MediaKey::FilePreview(id) => (client.file_preview(id).await, boxes.picture),
+        MediaKey::Emoji(id) => (client.emoji_image(id).await, boxes.emoji),
         MediaKey::External(url) => match fetcher {
-            Some(fetcher) => (fetcher.fetch(url).await, PICTURE_BOX),
+            Some(fetcher) => (fetcher.fetch(url).await, boxes.picture),
             None => return Err("no external image client".to_string()),
         },
     };
@@ -331,24 +374,52 @@ mod tests {
         media.cache.wanted(std::slice::from_ref(&key), t);
         media.cache.finish(key.clone(), Ok(image), t);
         // Nothing evicted, nothing pending: no trim.
-        media.on_tick(t + Duration::from_secs(30));
+        assert!(media.on_tick(t + Duration::from_secs(30)).is_none());
         assert_eq!(TRIMS.load(Ordering::SeqCst), 0);
         // The sweep evicts, but the old view may still hold the buffer.
         let stale = t + Duration::from_secs(16 * 60);
-        media.on_tick(stale);
+        assert!(media.on_tick(stale).is_none());
         assert!(!media.cache.snapshot().contains_key(&key));
         assert_eq!(TRIMS.load(Ordering::SeqCst), 0);
         assert!(media.trim_pending);
-        // The next tick trims, once.
-        media.on_tick(stale + Duration::from_secs(30));
+        // The next tick trims, once, on a blocking thread.
+        let trim = media.on_tick(stale + Duration::from_secs(30));
+        trim.expect("trim spawned").await.unwrap();
         assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
-        media.on_tick(stale + Duration::from_secs(60));
+        assert!(media.on_tick(stale + Duration::from_secs(60)).is_none());
         assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
         // A reset trims at the next tick too, not at once.
         media.reset();
         assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
-        media.on_tick(stale + Duration::from_secs(90));
+        let trim = media.on_tick(stale + Duration::from_secs(90));
+        trim.expect("trim spawned").await.unwrap();
         assert_eq!(TRIMS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn decode_boxes_follow_scale() {
+        let at = |s: f32| {
+            let b = Boxes::at(s);
+            (b.picture, b.emoji)
+        };
+        assert_eq!(at(1.0), ((400, 300), (32, 32)));
+        assert_eq!(at(2.0), ((800, 600), (64, 64)));
+        // Fractional scales round up, so the image is never upscaled.
+        assert_eq!(at(1.25), ((500, 375), (40, 40)));
+        assert_eq!(at(1.33), ((532, 399), (43, 43)));
+        // Clamped to 1x..3x.
+        assert_eq!(at(0.5), at(1.0));
+        assert_eq!(at(4.0), ((1200, 900), (96, 96)));
+        assert_eq!(at(f32::NAN), at(DEFAULT_SCALE));
+    }
+
+    #[tokio::test]
+    async fn set_scale_changes_the_boxes_of_later_fetches() {
+        let mut media = Media::new();
+        assert_eq!(media.boxes, Boxes::at(2.0));
+        media.set_scale(1.0);
+        assert_eq!(media.boxes.picture, (400, 300));
+        assert_eq!(media.boxes.emoji, (32, 32));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

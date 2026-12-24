@@ -49,6 +49,8 @@ pub enum Intent {
     LoadMedia(Vec<MediaKey>),
     /// Open the current team's channel with this `name`, if a member.
     OpenChannelByName(String),
+    /// The window's display scale factor: images decode to fit it.
+    SetScale(f32),
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -80,6 +82,7 @@ impl fmt::Debug for Intent {
             Intent::ToggleCategory(id) => f.debug_tuple("ToggleCategory").field(id).finish(),
             Intent::LoadMedia(keys) => f.debug_tuple("LoadMedia").field(keys).finish(),
             Intent::OpenChannelByName(n) => f.debug_tuple("OpenChannelByName").field(n).finish(),
+            Intent::SetScale(s) => f.debug_tuple("SetScale").field(s).finish(),
         }
     }
 }
@@ -415,6 +418,7 @@ impl Engine {
             Intent::ToggleCategory(id) => self.toggle_category(id).await,
             Intent::LoadMedia(keys) => self.load_media(&keys),
             Intent::OpenChannelByName(name) => self.open_channel_by_name(&name).await,
+            Intent::SetScale(scale) => self.media.set_scale(scale),
         }
     }
 
