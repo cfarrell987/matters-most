@@ -132,8 +132,9 @@ fn to_rgba(color: png::ColorType, row: &[u8], out: &mut [u8]) -> Result<(), Stri
 }
 
 /// Decodes a JPEG at a reduced DCT scale, then area-averages it into the
-/// box. What jpeg-decoder cannot read (16-bit, or anything it rejects) takes
-/// the full decode, so `image` gets its chance too.
+/// box. What jpeg-decoder cannot read within bounded memory (16-bit,
+/// lossless, large progressive) or rejects takes the full decode, whose
+/// allocation limit then decides, so `image` gets its chance too.
 fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Image, String> {
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
     let Some(info) = decoder.read_info().ok().and_then(|()| decoder.info()) else {
@@ -147,14 +148,18 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
         PixelFormat::CMYK32 => 4,
         PixelFormat::L16 => return full(bytes, max_w, max_h, limits),
     };
+    // jpeg-decoder decodes lossless JPEGs into full-size u16 planes, whatever
+    // the scale and unchecked by any limit.
+    if info.coding_process == CodingProcess::Lossless {
+        return full(bytes, max_w, max_h, limits);
+    }
     // A progressive JPEG keeps every DCT coefficient (2 bytes per sample) at
-    // full size, whatever the scale.
+    // full size, whatever the scale. Past this bound (exact without chroma
+    // subsampling, an overestimate with it) the full decode decides.
     if info.coding_process == CodingProcess::DctProgressive
         && u64::from(width) * u64::from(height) * channels as u64 * 2 > limits.fallback_alloc
     {
-        return Err(format!(
-            "{width}x{height} progressive JPEG exceeds the memory limit"
-        ));
+        return full(bytes, max_w, max_h, limits);
     }
     let (out_w, out_h) = fit(width, height, max_w, max_h);
     let ((sw, sh), pixels) = match decode_scaled(&mut decoder, out_w, out_h) {
@@ -168,7 +173,7 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
     if pixels.len() < stride * sh as usize {
         return Err("JPEG decoded to too few pixels".into());
     }
-    let mut average = AreaAverage::new((sw, sh), (out_w.min(sw), out_h.min(sh)));
+    let mut average = AreaAverage::new((sw, sh), (out_w, out_h));
     let mut rgba = vec![0u8; sw as usize * 4];
     for row in pixels.chunks_exact(stride).take(sh as usize) {
         let out = rgba.chunks_exact_mut(4).zip(row.chunks_exact(channels));
@@ -186,7 +191,7 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
 }
 
 /// Decodes at the smallest DCT scale covering `out_w` x `out_h` on both
-/// sides; returns the decoded size and its pixels.
+/// sides (never smaller than it); returns the decoded size and its pixels.
 fn decode_scaled(
     decoder: &mut jpeg_decoder::Decoder<&[u8]>,
     out_w: u32,
@@ -199,6 +204,10 @@ fn decode_scaled(
         (w, h) = decoder.scale(u16::MAX, want(out_h))?;
     } else if u32::from(w) < out_w {
         (w, h) = decoder.scale(want(out_w), u16::MAX)?;
+    }
+    if u32::from(w) < out_w || u32::from(h) < out_h {
+        // Full size: no side requested is reachable at a reduced scale.
+        (w, h) = decoder.scale(u16::MAX, u16::MAX)?;
     }
     Ok(((u32::from(w), u32::from(h)), decoder.decode()?))
 }
@@ -482,6 +491,28 @@ mod tests {
         out
     }
 
+    /// A lossless (SOF3) JPEG bomb: a header claiming `w` x `h` RGB, a DHT,
+    /// an SOS and EOI, with no entropy-coded data. jpeg-decoder would
+    /// zero-fill full-size planes for it.
+    fn lossless_jpeg_claiming(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x11, 0x08];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[0x03, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        // DHT: DC table 0 with one 1-bit code for category 0.
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+        out.extend_from_slice(&[0; 15]);
+        out.push(0);
+        // SOS: three components on table 0, predictor 1, no point transform.
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 0x03, 1, 0x00, 2, 0x00, 3, 0x00]);
+        out.extend_from_slice(&[1, 0, 0]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    /// A 64x48 progressive (SOF2) JPEG gradient, made with Pillow.
+    const PROGRESSIVE: &[u8] = include_bytes!("testdata/progressive-64x48.jpg");
+
     fn encode_png(
         (w, h): (u32, u32),
         color: png::ColorType,
@@ -536,6 +567,15 @@ mod tests {
         for px in img.rgba.chunks_exact(4) {
             assert_close(px, &[200, 100, 50, 255], 3, "jpeg colour");
         }
+        // Narrow: covering the width at 1/8 leaves the height short, so the
+        // scale is chosen again; the output is still exactly `fit`'s size.
+        for (w, h) in [(4, 4000), (7, 4003), (4001, 9)] {
+            let img = RgbImage::from_pixel(w, h, image::Rgb([200, 100, 50]));
+            let mut bytes = Cursor::new(Vec::new());
+            img.write_to(&mut bytes, ImageFormat::Jpeg).unwrap();
+            let img = decode_with(bytes.get_ref(), 800, 600, SMALL_ALLOC).unwrap();
+            assert_eq!((img.width, img.height), fit(w, h, 800, 600), "{w}x{h}");
+        }
     }
 
     #[test]
@@ -560,6 +600,46 @@ mod tests {
             let mean = diff as f64 / ours.rgba.len() as f64;
             assert!(mean < 2.0, "{w}x{h}: mean difference {mean}");
         }
+    }
+
+    #[test]
+    fn lossless_jpeg_takes_full_decode() {
+        // Under the pixel cap; jpeg-decoder would commit gigabytes for it.
+        let bytes = lossless_jpeg_claiming(16_000, 16_000);
+        for limits in [DecodeLimits::DEFAULT, SMALL_ALLOC] {
+            let started = Instant::now();
+            assert!(decode_with(&bytes, 800, 600, limits).is_err());
+            assert!(started.elapsed() < Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn large_progressive_jpeg_takes_full_decode() {
+        // 64 x 48 x 3 samples x 2 bytes = 18 KiB of coefficients: over a
+        // 16 KiB limit, so the full decode runs, and its 9 KiB of RGB fits.
+        let generous = DecodeLimits {
+            fallback_alloc: 16 * 1024,
+            ..DecodeLimits::DEFAULT
+        };
+        let img = decode_with(PROGRESSIVE, 32, 24, generous).unwrap();
+        assert_eq!((img.width, img.height), (32, 24));
+        let full = image::load_from_memory(PROGRESSIVE).unwrap();
+        assert_close(
+            &img.rgba,
+            imageops::thumbnail(&full, 32, 24).as_raw(),
+            0,
+            "progressive",
+        );
+        // Under a 4 KiB limit the full decode refuses it.
+        let tiny = DecodeLimits {
+            fallback_alloc: 4 * 1024,
+            ..DecodeLimits::DEFAULT
+        };
+        let err = decode_with(PROGRESSIVE, 32, 24, tiny).unwrap_err();
+        assert!(err.to_lowercase().contains("limit"), "{err}");
+        // Within the bound, jpeg-decoder decodes it at a reduced scale.
+        let img = decode_with(PROGRESSIVE, 32, 24, DecodeLimits::DEFAULT).unwrap();
+        assert_eq!((img.width, img.height), (32, 24));
     }
 
     #[test]

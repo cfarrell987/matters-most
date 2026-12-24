@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn fetch_permit_held_until_decode_starts() {
+    async fn fetch_permit_held_until_decode_finishes() {
         let fetches = Arc::new(Semaphore::new(2));
         let decodes = Arc::new(Semaphore::new(1));
         let fetched = Arc::new(AtomicUsize::new(0));
