@@ -545,19 +545,31 @@ impl Engine {
             self.store.current_team = self.store.teams.first().map(|t| t.id.clone());
         }
         self.emit();
-        self.store.crt_server = client.client_config().await?.collapsed_threads;
-        for p in client.my_preferences().await? {
+        self.error = None;
+        // Only teams and the current team's channels, members and categories
+        // are required; any other failure shows an error and is skipped.
+        if let Some(config) = self.optional(client.client_config().await)? {
+            self.store.crt_server = config.collapsed_threads;
+        }
+        for p in self
+            .optional(client.my_preferences().await)?
+            .unwrap_or_default()
+        {
             self.store.preferences.insert((p.category, p.name), p.value);
         }
         if let Some(team_id) = self.store.current_team.clone() {
-            self.load_team(&client, &team_id).await?;
+            self.sync_team(&client, &team_id).await?;
         }
-        self.unreads_throttle.note((), Instant::now());
-        self.fetch_team_unreads(&client).await?;
-        self.poll_presence(&client).await?;
-        self.fetch_missing_users(&client).await?;
-        self.error = None;
         self.resume_attempt = 0;
+        let opened = self.open_default(&client).await;
+        self.optional(opened)?;
+        self.unreads_throttle.note((), Instant::now());
+        let unreads = self.fetch_team_unreads(&client).await;
+        self.optional(unreads)?;
+        let presence = self.poll_presence(&client).await;
+        self.optional(presence)?;
+        let users = self.fetch_missing_users(&client).await;
+        self.optional(users)?;
         self.emit();
         if self.ws.is_none() && self.timer.is_none() {
             // Posts between the load and the first `Hello` would be missed.
@@ -572,29 +584,7 @@ impl Engine {
     /// its default channel.
     async fn load_team(&mut self, client: &Client, team_id: &str) -> Result<(), ApiError> {
         if !self.store.team_channels.contains_key(team_id) {
-            let me = self
-                .store
-                .me
-                .as_ref()
-                .map(|m| m.id.clone())
-                .unwrap_or_default();
-            let channels = client.my_channels(team_id).await?;
-            let members = client.my_channel_members(team_id).await?;
-            let categories = client.sidebar_categories(&me, team_id).await?;
-            self.store.set_channels(team_id, channels);
-            for member in members {
-                self.store.members.insert(member.channel_id.clone(), member);
-            }
-            self.store
-                .categories
-                .insert(team_id.to_string(), categories);
-            // `set_channels` may have dropped the open channel.
-            if let Some(open) = &self.store.open_channel
-                && !self.store.channels.contains_key(open)
-            {
-                self.store.open_channel = None;
-            }
-            self.emit();
+            self.sync_team(client, team_id).await?;
         }
         self.open_default(client).await
     }

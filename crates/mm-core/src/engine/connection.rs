@@ -6,8 +6,9 @@ use std::collections::HashSet;
 use mm_api::{ApiError, Client, WsConnection, WsEvent, websocket_url};
 use tokio::time::Instant;
 
+use super::effects::now_ms;
 use super::{Engine, TimerKind};
-use crate::events::apply_event;
+use crate::events::{Effect, apply_event};
 use crate::view::ConnState;
 
 impl Engine {
@@ -89,16 +90,24 @@ impl Engine {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let result = async {
-            if matches!(event, WsEvent::Hello { .. }) {
-                self.hello(&client).await?;
+        let mut synced = false;
+        if matches!(event, WsEvent::Hello { .. }) {
+            // The event itself still applies when the catch-up fails.
+            match self.hello(&client).await {
+                Ok(()) => synced = true,
+                Err(error) => self.rest_failed(error),
             }
-            let effects = apply_event(&mut self.store, event);
-            self.emit();
-            self.run_effects(&client, effects).await
+            if self.client.is_none() {
+                return;
+            }
         }
-        .await;
-        if let Err(error) = result {
+        let mut effects = apply_event(&mut self.store, event);
+        if synced {
+            // The resync just fetched the team unreads.
+            effects.retain(|e| *e != Effect::RefreshTeamUnreads);
+        }
+        self.emit();
+        if let Err(error) = self.run_effects(&client, effects).await {
             self.rest_failed(error);
         }
     }
@@ -111,7 +120,14 @@ impl Engine {
         self.error = None;
         self.presence_at = Some(Instant::now() + self.config.presence_interval);
         self.set_conn(ConnState::Connected);
-        self.run_catch_up(client).await
+        let caught_up = self.run_catch_up(client).await;
+        if self.store.crt_server.is_empty() {
+            // Failed at startup; retried on every `Hello` until it works.
+            if let Some(config) = self.optional(client.client_config().await)? {
+                self.store.crt_server = config.collapsed_threads;
+            }
+        }
+        caught_up
     }
 
     /// The catch-up retry timer fired: try again if the socket is still up.
@@ -127,17 +143,11 @@ impl Engine {
         }
     }
 
-    /// Catches up from `catch_up_since`, if set. Clears the mark on success;
-    /// on failure keeps it and schedules a retry with the backoff.
+    /// Resyncs the sidebar state and catches up posts from `catch_up_since`,
+    /// if set. Clears the mark on success; on failure keeps it and schedules
+    /// a retry with the backoff.
     async fn run_catch_up(&mut self, client: &Client) -> Result<(), ApiError> {
-        let Some(since) = self.catch_up_since else {
-            return Ok(());
-        };
-        if since == 0 {
-            // Nothing was loaded before the drop, so nothing can be missing.
-            self.catch_up_since = None;
-            return Ok(());
-        }
+        let since = self.catch_up_since.unwrap_or(0);
         match self.catch_up(client, since).await {
             Ok(()) => {
                 self.catch_up_since = None;
@@ -155,18 +165,77 @@ impl Engine {
         }
     }
 
-    /// Fetches posts created since `since`, for every channel with loaded
-    /// posts.
+    /// Refetches every loaded team's channels, members and categories, and
+    /// the team unreads: their counters include anything missed while
+    /// disconnected. Then fetches posts created since `since` (when non-zero)
+    /// for every channel with loaded posts; those are already counted.
     async fn catch_up(&mut self, client: &Client, since: i64) -> Result<(), ApiError> {
-        let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
-        channels.extend(self.store.channel_posts.keys().cloned());
-        let mut channels: Vec<String> = channels.into_iter().collect();
-        channels.sort();
-        for channel_id in channels {
-            let list = client.channel_posts_since(&channel_id, since).await?;
-            self.store.merge_post_list(&channel_id, list);
+        let had_open = self.store.open_channel.is_some();
+        let mut teams: Vec<String> = self.store.team_channels.keys().cloned().collect();
+        teams.sort();
+        for team in teams {
+            self.sync_team(client, &team).await?;
+        }
+        self.unreads_throttle.note((), Instant::now());
+        self.fetch_team_unreads(client).await?;
+        if since > 0 {
+            let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
+            channels.extend(self.store.channel_posts.keys().cloned());
+            channels.retain(|id| self.store.channels.contains_key(id));
+            let mut channels: Vec<String> = channels.into_iter().collect();
+            channels.sort();
+            for channel_id in channels {
+                let list = client.channel_posts_since(&channel_id, since).await?;
+                self.store.merge_post_list(&channel_id, list);
+            }
         }
         self.emit();
-        self.fetch_missing_users(client).await
+        self.fetch_missing_users(client).await?;
+        match self.store.open_channel.clone() {
+            // The open channel is gone (left or archived meanwhile).
+            None if had_open => self.open_default(client).await,
+            Some(open) if self.store.focused => {
+                let unread = self.store.channel_unread(&open);
+                if unread.unread || unread.mentions > 0 {
+                    self.store.apply_viewed(&open, now_ms());
+                    self.emit();
+                    self.mark_viewed(client, open).await?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Fetches a team's channels, my memberships and its categories, and
+    /// replaces them in the store. Clears `open_channel` if it was dropped.
+    pub(super) async fn sync_team(
+        &mut self,
+        client: &Client,
+        team_id: &str,
+    ) -> Result<(), ApiError> {
+        let me = self
+            .store
+            .me
+            .as_ref()
+            .map(|m| m.id.clone())
+            .unwrap_or_default();
+        let channels = client.my_channels(team_id).await?;
+        let members = client.my_channel_members(team_id).await?;
+        let categories = client.sidebar_categories(&me, team_id).await?;
+        self.store.set_channels(team_id, channels);
+        for member in members {
+            self.store.members.insert(member.channel_id.clone(), member);
+        }
+        self.store
+            .categories
+            .insert(team_id.to_string(), categories);
+        if let Some(open) = &self.store.open_channel
+            && !self.store.channels.contains_key(open)
+        {
+            self.store.open_channel = None;
+        }
+        self.emit();
+        Ok(())
     }
 }

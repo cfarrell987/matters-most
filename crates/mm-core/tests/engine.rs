@@ -1499,3 +1499,125 @@ async fn select_team_loads_its_sidebar_and_refreshes_team_unreads() {
     assert_eq!(titles(&v), ["Channels", "Direct Messages"]);
     wait_requests(&h.server, before + 1, |r| r.url.path() == unread_path).await;
 }
+
+/// Answers `GET users/me/teams/t_acme/channels[/members]` with these, above
+/// the workspace defaults.
+async fn mount_team_state(
+    server: &MockServer,
+    channels: Vec<Channel>,
+    members: Vec<ChannelMember>,
+) {
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(channels))
+        .with_priority(5)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels/members"))
+        .respond_with(ok_json(members))
+        .with_priority(5)
+        .mount(server)
+        .await;
+}
+
+const MEMBERS_PATH: &str = "/api/v4/users/me/teams/t_acme/channels/members";
+
+#[tokio::test]
+async fn reconnect_resyncs_unreads_of_unopened_channels() {
+    let (close_first, wait_close) = gate();
+    let h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), wait_close, Step::Close]),
+        WsScript::frames(vec![hello()], false),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert!(!find_item(&v, "c_town").unwrap().unread);
+    // The initial load and the first `Hello` each read the members.
+    wait_requests(&h.server, 2, |r| r.url.path() == MEMBERS_PATH).await;
+    wait_requests(&h.server, 1, view_of("c_off")).await;
+
+    // While the socket is down, messages land in Town Square (one mentions
+    // me) and in the open Off-Topic.
+    let mut chans = workspace_channels();
+    for c in &mut chans {
+        c.total_msg_count = 3;
+        c.total_msg_count_root = 3;
+        c.last_post_at = 400;
+    }
+    let mut town = member("c_town");
+    town.msg_count = 1;
+    town.msg_count_root = 1;
+    town.mention_count = 1;
+    town.mention_count_root = 1;
+    let read = |id: &str| ChannelMember {
+        msg_count: 3,
+        msg_count_root: 3,
+        ..member(id)
+    };
+    mount_team_state(&h.server, chans, vec![town, read("c_aaa"), member("c_off")]).await;
+    close_first.send(()).unwrap();
+
+    let v = until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected && find_item(v, "c_town").is_some_and(|c| c.unread)
+    })
+    .await;
+    let town = find_item(&v, "c_town").unwrap();
+    assert_eq!(town.mentions, 1, "{town:?}");
+    assert!(v.teams.iter().find(|t| t.id == "t_acme").unwrap().mentions == 1);
+    assert!(!find_item(&v, "c_aaa").unwrap().unread);
+    // The open channel, focused, is marked read on the server too.
+    let v = until_view(&mut rx, |v| {
+        find_item(v, "c_off").is_some_and(|c| !c.unread)
+    })
+    .await;
+    assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+    wait_requests(&h.server, 2, view_of("c_off")).await;
+    wait_requests(&h.server, 3, |r| r.url.path() == CATEGORIES_PATH).await;
+}
+
+#[tokio::test]
+async fn hello_runs_even_if_catch_up_fails() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    // The initial load reads the members; every resync after that fails.
+    Mock::given(method("GET"))
+        .and(path(MEMBERS_PATH))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(5)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(MEMBERS_PATH))
+        .respond_with(ok_json(vec![
+            member("c_town"),
+            member("c_aaa"),
+            member("c_off"),
+        ]))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_off/posts"))
+        .and(query_param("since", "100"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| {
+        logged_in(v) && v.connection == ConnState::Connected
+    })
+    .await;
+    // The initial load's refresh, then the one `Hello` asks for.
+    wait_requests(&h.server, 2, |r| {
+        r.url.path() == "/api/v4/users/me/teams/unread"
+    })
+    .await;
+}

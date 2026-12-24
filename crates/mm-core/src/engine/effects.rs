@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mm_api::{ApiError, ChannelType, Client};
 use tokio::time::Instant;
 
-use super::Engine;
+use super::{Engine, describe};
 use crate::events::Effect;
 use crate::sidebar::build_sidebar;
 
@@ -89,6 +89,25 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
 }
 
 impl Engine {
+    /// The result of a call that may fail without stopping the caller: a 401
+    /// still signs out (`Err`); anything else is logged, shown as the error
+    /// and gives `None`.
+    pub(super) fn optional<T>(
+        &mut self,
+        result: Result<T, ApiError>,
+    ) -> Result<Option<T>, ApiError> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(ApiError::Unauthorized) => Err(ApiError::Unauthorized),
+            Err(error) => {
+                tracing::warn!(%error, "optional request failed; continuing");
+                self.error = Some(describe(&error));
+                self.emit();
+                Ok(None)
+            }
+        }
+    }
+
     /// Runs effects in order. A 401 stops at once; other failures are
     /// reported after the rest ran. Success of a REST call clears the error.
     pub(super) async fn run_effects(
@@ -218,7 +237,11 @@ impl Engine {
     }
 
     /// Tells the server a channel was viewed, throttled per channel.
-    async fn mark_viewed(&mut self, client: &Client, id: String) -> Result<bool, ApiError> {
+    pub(super) async fn mark_viewed(
+        &mut self,
+        client: &Client,
+        id: String,
+    ) -> Result<bool, ApiError> {
         if !self.store.channels.contains_key(&id)
             || !self.view_throttle.admit(id.clone(), Instant::now())
         {
