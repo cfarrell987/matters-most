@@ -2,7 +2,6 @@
 //! revoked-token probe, and catching up on posts missed while disconnected.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use mm_api::{ApiError, Client, WsConnection, WsEvent, websocket_url};
 use tokio::time::Instant;
@@ -11,9 +10,6 @@ use super::effects::now_ms;
 use super::{Engine, TimerKind};
 use crate::events::{Effect, apply_event};
 use crate::view::ConnState;
-
-/// A first `Hello` this soon after the initial load skips the resync.
-const FRESH_LOAD: Duration = Duration::from_secs(5);
 
 impl Engine {
     pub(super) async fn connect_ws(&mut self) {
@@ -48,7 +44,7 @@ impl Engine {
     fn connection_lost(&mut self) {
         self.ws = None;
         self.presence_at = None;
-        self.loaded_at = None;
+        self.fresh_load = false;
         let seen = self.store.newest_seen_at;
         self.catch_up_since = Some(self.catch_up_since.map_or(seen, |since| since.min(seen)));
         // The next `Hello` catches up; a pending retry is moot.
@@ -127,11 +123,8 @@ impl Engine {
         // Images that failed while offline get another try when next shown.
         self.media.cache.clear_failed();
         self.set_conn(ConnState::Connected);
-        // A load that finished moments ago already holds fresh state.
-        let fresh = self
-            .loaded_at
-            .take()
-            .is_some_and(|at| at.elapsed() < FRESH_LOAD);
+        // The first `Hello` after the initial load needs only the counts.
+        let fresh = std::mem::take(&mut self.fresh_load);
         let caught_up = self.run_catch_up(client, fresh).await;
         if self.store.crt_server.is_empty() {
             // Failed at startup; retried on every `Hello` until it works.
@@ -155,9 +148,10 @@ impl Engine {
         }
     }
 
-    /// Resyncs the sidebar state (unless `fresh`) and catches up posts from `catch_up_since`,
-    /// if set. Clears the mark on success; on failure keeps it and schedules
-    /// a retry with the backoff.
+    /// Resyncs the sidebar state (only the current team's counts if `fresh`)
+    /// and catches up posts from `catch_up_since`, if set. Clears the mark on
+    /// success; on failure keeps it and schedules a (full) retry with the
+    /// backoff.
     async fn run_catch_up(&mut self, client: &Client, fresh: bool) -> Result<(), ApiError> {
         let since = self.catch_up_since.unwrap_or(0);
         match self.catch_up(client, since, fresh).await {
@@ -179,12 +173,21 @@ impl Engine {
 
     /// Refetches every loaded team's channels, members and categories, and
     /// the team unreads: their counters include anything missed while
-    /// disconnected. Then fetches posts created since `since` (when non-zero)
-    /// for every channel with loaded posts; those are already counted.
+    /// disconnected. When `fresh` (the first `Hello` after the initial load,
+    /// however long the socket took) the rest is that recent, so only the
+    /// current team's members are refetched: one request for the unread and
+    /// mention counts of anything posted between the load and the `Hello`.
+    /// Then fetches posts created since `since` (when non-zero) for every
+    /// channel with loaded posts; those are already counted.
     async fn catch_up(&mut self, client: &Client, since: i64, fresh: bool) -> Result<(), ApiError> {
         let had_open = self.store.open_channel.is_some();
-        // Right after the initial load the sidebar state is current already.
-        if !fresh {
+        if fresh {
+            if let Some(team) = self.store.current_team.clone() {
+                for member in client.my_channel_members(&team).await? {
+                    self.store.members.insert(member.channel_id.clone(), member);
+                }
+            }
+        } else {
             let mut teams: Vec<String> = self.store.team_channels.keys().cloned().collect();
             teams.sort();
             for team in teams {

@@ -81,13 +81,14 @@ pub struct ViewModel {
     pub me_username: String,
 }
 
-/// Builds a snapshot from the store. Posts are those of the open channel, in
-/// order, replies included.
+/// Builds a snapshot from the store and the shared `media` snapshot. Posts
+/// are those of the open channel, in order, replies included.
 pub fn build_view(
     store: &Store,
     session: &SessionState,
     conn: &ConnState,
     error: Option<&str>,
+    media: Arc<HashMap<MediaKey, MediaState>>,
 ) -> ViewModel {
     let sections = store
         .current_team
@@ -155,7 +156,7 @@ pub fn build_view(
         posts,
         error: error.map(str::to_string),
         last_server: None,
-        media: Arc::default(),
+        media,
         me_username: store
             .me
             .as_ref()
@@ -213,6 +214,7 @@ mod tests {
             },
             &ConnState::Connected,
             Some("oops"),
+            Arc::default(),
         );
         assert_eq!(view.error.as_deref(), Some("oops"));
         assert_eq!(
@@ -239,7 +241,13 @@ mod tests {
         for p in posts {
             store.upsert_post(p);
         }
-        build_view(&store, &SessionState::Starting, &ConnState::Offline, None)
+        build_view(
+            &store,
+            &SessionState::Starting,
+            &ConnState::Offline,
+            None,
+            Arc::default(),
+        )
     }
 
     fn post_at(id: &str, user: &str, at: i64, kind: &str) -> Post {
@@ -286,10 +294,32 @@ mod tests {
             ..Default::default()
         };
         store.upsert_post(post_at("a", "u1", 1, ""));
-        let build = || build_view(&store, &SessionState::Starting, &ConnState::Offline, None);
+        let build = || {
+            build_view(
+                &store,
+                &SessionState::Starting,
+                &ConnState::Offline,
+                None,
+                Arc::default(),
+            )
+        };
         let (one, two) = (build(), build());
         assert!(Arc::ptr_eq(&one.posts[0].body, &two.posts[0].body));
         assert!(Arc::ptr_eq(&one.posts[0].body, &store.rich["a"]));
+    }
+
+    #[test]
+    fn build_view_shares_the_media_snapshot() {
+        let store = Store::default();
+        let media: Arc<HashMap<MediaKey, MediaState>> = Arc::default();
+        let view = build_view(
+            &store,
+            &SessionState::Starting,
+            &ConnState::Offline,
+            None,
+            Arc::clone(&media),
+        );
+        assert!(Arc::ptr_eq(&view.media, &media));
     }
 
     #[test]
@@ -324,7 +354,13 @@ mod tests {
                 channel("weird", ChannelType::Unknown),
             ],
         );
-        let view = build_view(&store, &SessionState::Starting, &ConnState::Offline, None);
+        let view = build_view(
+            &store,
+            &SessionState::Starting,
+            &ConnState::Offline,
+            None,
+            Arc::default(),
+        );
         let ids: Vec<&str> = view
             .sections
             .iter()

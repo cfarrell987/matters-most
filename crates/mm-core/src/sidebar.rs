@@ -607,7 +607,13 @@ mod tests {
     }
 
     fn view_of(s: &Store) -> crate::view::ViewModel {
-        build_view(s, &SessionState::Starting, &ConnState::Offline, None)
+        build_view(
+            s,
+            &SessionState::Starting,
+            &ConnState::Offline,
+            None,
+            Default::default(),
+        )
     }
 
     #[test]

@@ -1527,20 +1527,53 @@ async fn mount_team_state(
 const MEMBERS_PATH: &str = "/api/v4/users/me/teams/t_acme/channels/members";
 
 #[tokio::test]
-async fn first_hello_after_fresh_load_skips_resync() {
-    let h = Harness::quiet().await;
+async fn first_hello_refetches_members_not_team() {
+    let (send_hello, wait_hello) = gate();
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        wait_hello,
+        Step::Text(hello()),
+    ])])
+    .await;
     mount_login_ok(&h.server).await;
     mount_workspace(&h.server).await;
     let (tx, mut rx) = h.start();
     tx.send(h.login()).unwrap();
-    // `loaded` needs `Connected`, which only the first `Hello` sets.
-    until_view(&mut rx, loaded).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Loaded, but the socket has not said `Hello` yet.
+    let v = until_view(&mut rx, |v| logged_in(v) && !v.posts.is_empty()).await;
+    assert_ne!(v.connection, ConnState::Connected);
+    assert_eq!(find_item(&v, "c_town").unwrap().mentions, 0);
+    // A mention lands in Town Square between the load and the `Hello`.
+    let mut town = member("c_town");
+    town.mention_count = 1;
+    town.mention_count_root = 1;
+    mount_team_state(
+        &h.server,
+        workspace_channels(),
+        vec![town, member("c_aaa"), member("c_off")],
+    )
+    .await;
+    send_hello.send(()).unwrap();
+    let v = until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected
+            && find_item(v, "c_town").is_some_and(|c| c.mentions == 1)
+    })
+    .await;
+    assert_eq!(
+        v.teams.iter().find(|t| t.id == "t_acme").unwrap().mentions,
+        1
+    );
+    // The catch-up of posts since the load runs after the members.
+    wait_requests(&h.server, 1, |r| {
+        r.url.query_pairs().any(|(k, _)| k == "since")
+    })
+    .await;
     let reqs = h.server.received_requests().await.unwrap();
     let count = |path: &str| reqs.iter().filter(|r| r.url.path() == path).count();
-    // The initial load read them; the `Hello` right after did not again.
-    assert_eq!(count(MEMBERS_PATH), 1);
+    // Members twice (load, `Hello`); the rest of the team sync only once.
+    assert_eq!(count(MEMBERS_PATH), 2);
+    assert_eq!(count("/api/v4/users/me/teams/t_acme/channels"), 1);
     assert_eq!(count(CATEGORIES_PATH), 1);
+    assert_eq!(count("/api/v4/users/me/teams/unread"), 1);
 }
 
 #[tokio::test]
@@ -1557,8 +1590,8 @@ async fn reconnect_resyncs_unreads_of_unopened_channels() {
     tx.send(h.login()).unwrap();
     let v = until_view(&mut rx, loaded).await;
     assert!(!find_item(&v, "c_town").unwrap().unread);
-    // Only the initial load reads the members; the first `Hello` skips it.
-    wait_requests(&h.server, 1, |r| r.url.path() == MEMBERS_PATH).await;
+    // The initial load and the first `Hello` read the members.
+    wait_requests(&h.server, 2, |r| r.url.path() == MEMBERS_PATH).await;
     wait_requests(&h.server, 1, view_of("c_off")).await;
 
     // While the socket is down, messages land in Town Square (one mentions
@@ -1962,6 +1995,70 @@ async fn duplicate_load_media_fetches_once() {
     assert_eq!(fetched, 1);
 }
 
+/// One connection to `gated_image_server`.
+struct Gated {
+    /// Fires when the request has been read.
+    arrived: oneshot::Receiver<()>,
+    /// Fire to send the response.
+    release: oneshot::Sender<()>,
+    /// Fires once the client has read the response and hung up.
+    consumed: oneshot::Receiver<()>,
+}
+
+/// An HTTP server on 127.0.0.1 answering its i-th connection with
+/// `bodies[i]` (a PNG), each only once released, so a test orders responses
+/// explicitly. Returns its base URL.
+fn gated_image_server(bodies: Vec<Vec<u8>>) -> (String, Vec<Gated>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut gates = Vec::new();
+    let mut ends = Vec::new();
+    for body in bodies {
+        let (arrived_tx, arrived) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel::<()>();
+        let (consumed_tx, consumed) = oneshot::channel();
+        gates.push(Gated {
+            arrived,
+            release,
+            consumed,
+        });
+        ends.push((body, arrived_tx, release_rx, consumed_tx));
+    }
+    std::thread::spawn(move || {
+        for (body, arrived, release, consumed) in ends {
+            let Ok((mut tcp, _)) = listener.accept() else {
+                return;
+            };
+            // Each connection waits on its own thread, so the next is
+            // accepted meanwhile.
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tcp.read(&mut buf).unwrap();
+                    assert!(n > 0, "request cut short");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let _ = arrived.send(());
+                if release.blocking_recv().is_err() {
+                    return;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                tcp.write_all(head.as_bytes()).unwrap();
+                tcp.write_all(&body).unwrap();
+                let _ = tcp.shutdown(std::net::Shutdown::Write);
+                while tcp.read(&mut buf).is_ok_and(|n| n > 0) {}
+                let _ = consumed.send(());
+            });
+        }
+    });
+    (base, gates)
+}
+
 #[tokio::test]
 async fn logout_drops_late_media_results() {
     // One quiet socket per session.
@@ -1974,36 +2071,67 @@ async fn logout_drops_late_media_results() {
         .respond_with(ok_json(json!({"status": "OK"})))
         .mount(&h.server)
         .await;
-    // The first session's fetch answers after it has signed out; the next
-    // session's fetch of the same key answers well after that.
-    Mock::given(method("GET"))
-        .and(path("/api/v4/files/f1/preview"))
-        .respond_with(png_response(1600, 1200).set_delay(Duration::from_millis(300)))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&h.server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/v4/files/f1/preview"))
-        .respond_with(png_response(64, 48).set_delay(Duration::from_millis(1500)))
-        .with_priority(2)
-        .mount(&h.server)
-        .await;
+    // The first session's fetch answers 1600x1200 (800x600 once decoded),
+    // the second session's 64x48.
+    let (base, gates) = gated_image_server(vec![png(1600, 1200), png(64, 48)]);
+    let [old, new]: [Gated; 2] = gates.try_into().ok().unwrap();
+    let key = MediaKey::External(format!("{base}/pic.png"));
     let (tx, mut rx) = h.start();
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
-    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
-    wait_requests(&h.server, 1, |r| r.url.path() == "/api/v4/files/f1/preview").await;
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    old.arrived.await.unwrap();
     tx.send(Intent::Logout).unwrap();
     let v = until_view(&mut rx, |v| !logged_in(v)).await;
     assert!(v.media.is_empty());
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
-    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
-    // The old session's 800x600 result arrives while this one is loading
-    // and must not be taken for it.
-    let v = until_view(&mut rx, |v| ready_size(v, &file_key("f1")).is_some()).await;
-    assert_eq!(ready_size(&v, &file_key("f1")), Some((64, 48)));
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    new.arrived.await.unwrap();
+    // The old session's result arrives while this one is loading...
+    old.release.send(()).unwrap();
+    old.consumed.await.unwrap();
+    // ...and only then this session's.
+    new.release.send(()).unwrap();
+    let (out, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if ready_size(v, &key).is_some()),
+    )
+    .await;
+    let Output::View(v) = out else { unreachable!() };
+    assert_eq!(ready_size(&v, &key), Some((64, 48)));
+    for out in seen {
+        if let Output::View(v) = out {
+            assert!(ready_size(&v, &key).is_none(), "old result taken");
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_media_through_engine() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/ext/pic.png"))
+        .respond_with(png_response(1600, 1200))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let key = MediaKey::External(format!("{}/ext/pic.png", h.server.uri()));
+    tx.send(Intent::LoadMedia(vec![key.clone()])).unwrap();
+    let v = until_view(&mut rx, |v| ready_size(v, &key).is_some()).await;
+    assert_eq!(ready_size(&v, &key), Some((800, 600)));
+    // External fetches never carry the session token.
+    let reqs = h.server.received_requests().await.unwrap();
+    let fetch = reqs
+        .iter()
+        .find(|r| r.url.path() == "/ext/pic.png")
+        .unwrap();
+    assert!(!fetch.headers.contains_key("authorization"));
 }
 
 #[tokio::test]

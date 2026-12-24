@@ -5,6 +5,7 @@
 //! sweeps of stale images.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use mm_api::{Client, ExternalFetcher};
@@ -54,8 +55,9 @@ pub(super) struct Media {
     decodes: Arc<Semaphore>,
     tx: mpsc::UnboundedSender<Done>,
     rx: mpsc::UnboundedReceiver<Done>,
-    /// Bumped on every reset, so results of an earlier session are dropped.
-    generation: u64,
+    /// Bumped on every reset. Tasks of an earlier session see it and give up
+    /// before decoding; results they still send are dropped.
+    generation: Arc<AtomicU64>,
     sweeps: Interval,
     /// Set when images were dropped; the next sweep tick returns the memory
     /// to the OS. Not at once: the last emitted view (and the app's image
@@ -82,11 +84,37 @@ impl Media {
             decodes: Arc::new(Semaphore::new(MAX_DECODES)),
             tx,
             rx,
-            generation: 0,
+            generation: Arc::default(),
             sweeps,
             trim_pending: false,
             trim: heap::trim,
         }
+    }
+
+    /// Whether the session of now is still the current one.
+    fn is_current(&self) -> impl Fn() -> bool + Send + 'static {
+        let generation = Arc::clone(&self.generation);
+        let now = generation.load(Ordering::SeqCst);
+        move || generation.load(Ordering::SeqCst) == now
+    }
+
+    /// Runs `load` for `key` on its own task. Its result comes back through
+    /// `next`, and so does an `Err` if the task panics or is dropped first,
+    /// so the key never stays `Loading`.
+    pub(super) fn spawn_load(
+        &self,
+        key: MediaKey,
+        load: impl Future<Output = Result<Image, String>> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let report = Report {
+            tx: self.tx.clone(),
+            generation: self.generation.load(Ordering::SeqCst),
+            key: Some(key),
+        };
+        tokio::spawn(async move {
+            let result = load.await;
+            report.send(result);
+        })
     }
 
     /// Forgets every image; results still in flight will be ignored, and
@@ -94,7 +122,7 @@ impl Media {
     /// memory goes back to the OS at the next sweep tick.
     pub(super) fn reset(&mut self) {
         self.cache.clear();
-        self.generation += 1;
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.fetches = Arc::new(Semaphore::new(MAX_FETCHES));
         self.trim_pending = true;
     }
@@ -116,7 +144,7 @@ impl Media {
 
     /// Takes in a finished fetch unless it belongs to an earlier session.
     fn done(&mut self, (generation, key, result): Done) {
-        if generation == self.generation {
+        if generation == self.generation.load(Ordering::SeqCst) {
             self.cache.finish(key, result, now());
         }
     }
@@ -138,6 +166,32 @@ impl Media {
     }
 }
 
+/// Sends a media task's result once; if the task ends without one (it
+/// panicked or was dropped), sends an `Err` from `drop` instead.
+struct Report {
+    tx: mpsc::UnboundedSender<Done>,
+    generation: u64,
+    /// `None` once sent.
+    key: Option<MediaKey>,
+}
+
+impl Report {
+    fn send(mut self, result: Result<Image, String>) {
+        if let Some(key) = self.key.take() {
+            let _ = self.tx.send((self.generation, key, result));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let error = "media task ended without a result".to_string();
+            let _ = self.tx.send((self.generation, key, Err(error)));
+        }
+    }
+}
+
 impl Engine {
     /// Starts fetching the keys that are not cached or loading yet; keys
     /// already `Ready` are marked as just used.
@@ -151,11 +205,11 @@ impl Engine {
             let fetcher = media.fetcher.clone();
             let fetches = Arc::clone(&media.fetches);
             let decodes = Arc::clone(&media.decodes);
-            let tx = media.tx.clone();
-            let generation = media.generation;
-            tokio::spawn(async move {
-                let result = load(&client, fetcher.as_ref(), &key, &fetches, &decodes).await;
-                let _ = tx.send((generation, key, result));
+            let is_current = media.is_current();
+            let task_key = key.clone();
+            media.spawn_load(key, async move {
+                let fetch = fetch(&client, fetcher.as_ref(), &task_key);
+                load(fetch, &fetches, &decodes, is_current).await
             });
         }
     }
@@ -177,18 +231,19 @@ impl Engine {
     }
 }
 
-/// Fetches `key`, then decodes it into its display box.
+/// Runs `fetch`, then decodes the bytes into their display box unless the
+/// session has changed meanwhile.
 async fn load(
-    client: &Client,
-    fetcher: Option<&ExternalFetcher>,
-    key: &MediaKey,
+    fetch: impl Future<Output = Result<(Vec<u8>, (u32, u32)), String>>,
     fetches: &Semaphore,
     decodes: &Semaphore,
+    is_current: impl Fn() -> bool,
 ) -> Result<Image, String> {
     fetch_then_decode(
         fetches,
         decodes,
-        fetch(client, fetcher, key),
+        is_current,
+        fetch,
         |(bytes, (max_w, max_h))| decode(&bytes, max_w, max_h),
     )
     .await
@@ -197,10 +252,14 @@ async fn load(
 /// Runs `fetch` under a permit of `fetches`, then `decode` on its output on
 /// a blocking thread under a permit of `decodes`. The fetch permit is held
 /// until the decode is done, so fetched bytes in memory (waiting or being
-/// decoded) never exceed `MAX_FETCHES` x `MAX_MEDIA_BYTES`.
+/// decoded) never exceed `MAX_FETCHES` x `MAX_MEDIA_BYTES`. Gives up without
+/// decoding if `is_current` turns false (the session ended), checked before
+/// waiting for the decode permit and again once it is held, so an earlier
+/// session's queued work never delays the next session's decodes.
 async fn fetch_then_decode<F, D, B, T>(
     fetches: &Semaphore,
     decodes: &Semaphore,
+    is_current: impl Fn() -> bool,
     fetch: F,
     decode: D,
 ) -> Result<T, String>
@@ -212,7 +271,14 @@ where
 {
     let _fetch = fetches.acquire().await.map_err(|e| e.to_string())?;
     let bytes = fetch.await?;
+    const STALE: &str = "session ended before the decode";
+    if !is_current() {
+        return Err(STALE.into());
+    }
     let _decode = decodes.acquire().await.map_err(|e| e.to_string())?;
+    if !is_current() {
+        return Err(STALE.into());
+    }
     tokio::task::spawn_blocking(move || decode(bytes))
         .await
         .map_err(|e| e.to_string())?
@@ -238,7 +304,9 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use crate::media::MediaState;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -297,13 +365,19 @@ mod tests {
                 );
                 tokio::spawn(async move {
                     let fetches = Semaphore::new(6);
-                    fetch_then_decode(&fetches, &decodes, async { Ok(()) }, move |()| {
-                        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(20));
-                        running.fetch_sub(1, Ordering::SeqCst);
-                        Ok(())
-                    })
+                    fetch_then_decode(
+                        &fetches,
+                        &decodes,
+                        || true,
+                        async { Ok(()) },
+                        move |()| {
+                            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                            peak.fetch_max(now, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
                     .await
                 })
             })
@@ -335,10 +409,16 @@ mod tests {
                         fetched.fetch_add(1, Ordering::SeqCst);
                         Ok(())
                     };
-                    fetch_then_decode(&fetches, &decodes, fetch, move |()| {
-                        released.lock().unwrap().recv().unwrap();
-                        Ok(())
-                    })
+                    fetch_then_decode(
+                        &fetches,
+                        &decodes,
+                        || true,
+                        fetch,
+                        move |()| {
+                            released.lock().unwrap().recv().unwrap();
+                            Ok(())
+                        },
+                    )
                     .await
                 })
             })
@@ -361,5 +441,81 @@ mod tests {
         }
         assert_eq!(fetched.load(Ordering::SeqCst), 3);
         assert_eq!(fetches.available_permits(), 2);
+    }
+
+    /// Takes the next finished fetch into `media`.
+    async fn take_done(media: &mut Media) {
+        match media.next().await {
+            MediaEvent::Done(done) => media.handle(MediaEvent::Done(done)),
+            MediaEvent::Sweep => panic!("sweep before the result"),
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_fetch_task_reports_failure() {
+        let mut media = Media::new();
+        let (panics, dropped) = (
+            MediaKey::FilePreview("p".into()),
+            MediaKey::Emoji("d".into()),
+        );
+        media
+            .cache
+            .wanted(&[panics.clone(), dropped.clone()], now());
+        media.spawn_load(panics.clone(), async { panic!("fetch blew up") });
+        // A task dropped before it finishes, as on runtime shutdown.
+        let stuck = media.spawn_load(dropped.clone(), std::future::pending());
+        stuck.abort();
+        take_done(&mut media).await;
+        take_done(&mut media).await;
+        let snap = media.cache.snapshot();
+        assert_eq!(snap[&panics], MediaState::Failed);
+        assert_eq!(snap[&dropped], MediaState::Failed);
+    }
+
+    #[tokio::test]
+    async fn stale_generation_skips_decode() {
+        let generation = Arc::new(AtomicU64::new(0));
+        let current = {
+            let generation = Arc::clone(&generation);
+            move || generation.load(Ordering::SeqCst) == 0
+        };
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let decode = |decoded: &Arc<AtomicUsize>| {
+            let decoded = Arc::clone(decoded);
+            move |()| {
+                decoded.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let fetches = Arc::new(Semaphore::new(MAX_FETCHES));
+        let decodes = Arc::new(Semaphore::new(MAX_DECODES));
+        // Signed out during the fetch: given up before the decode permit.
+        let fetch = async {
+            generation.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let result =
+            fetch_then_decode(&fetches, &decodes, current.clone(), fetch, decode(&decoded)).await;
+        assert!(result.is_err());
+        assert_eq!(decoded.load(Ordering::SeqCst), 0);
+        assert_eq!(decodes.available_permits(), MAX_DECODES);
+
+        // Signed out while queued behind an earlier decode: given up once
+        // the permit comes, without decoding.
+        generation.store(0, Ordering::SeqCst);
+        let held = Arc::clone(&decodes).acquire_owned().await.unwrap();
+        let task = tokio::spawn({
+            let (fetches, decodes, current) = (Arc::clone(&fetches), Arc::clone(&decodes), current);
+            let decode = decode(&decoded);
+            async move { fetch_then_decode(&fetches, &decodes, current, async { Ok(()) }, decode).await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        generation.fetch_add(1, Ordering::SeqCst);
+        drop(held);
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(decoded.load(Ordering::SeqCst), 0);
+        assert_eq!(decodes.available_permits(), MAX_DECODES);
     }
 }

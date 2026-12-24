@@ -433,12 +433,27 @@ async fn upload_png(url: &str, token: &str, channel_id: &str) -> String {
     body["file_infos"][0]["id"].as_str().unwrap().to_string()
 }
 
+/// Deletes a test leftover. A failure does not fail the test, but is
+/// reported so the leftover is noticed.
 async fn delete(url: &str, token: &str, path: &str) {
-    let _ = reqwest::Client::new()
+    let result = reqwest::Client::new()
         .delete(format!("{url}/api/v4/{path}"))
         .bearer_auth(token)
         .send()
-        .await;
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    if let Err(error) = result {
+        eprintln!("cleanup: DELETE {path} failed: {error}");
+    }
+}
+
+/// 64 random bits as hex, so names from concurrent or repeated runs never
+/// collide.
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_i64(now_ms());
+    format!("{:016x}", hasher.finish())
 }
 
 async fn town_square_id(client: &Client) -> String {
@@ -497,7 +512,7 @@ async fn file_preview_and_emoji_image_fetch() {
     let channel = town_square_id(&client).await;
     let file_id = upload_png(&url, &token, &channel).await;
 
-    let name = format!("mmtest_{}", now_ms());
+    let name = format!("mmtest_{}", random_suffix());
     let form = reqwest::multipart::Form::new()
         .text(
             "emoji",

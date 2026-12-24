@@ -21,11 +21,19 @@ eval "$(sed -n '/^URL=/p;/^ADMIN_USER=/p;/^ADMIN_PASS=/p;/^TEAM=/p;/^API=/p' "$(
 
 json_field() { python3 -I -c 'import sys,json;print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
-token=$(curl -si -X POST "$API/users/login" \
-  -d "$(python3 -I -c 'import json,sys;print(json.dumps({"login_id":sys.argv[1],"password":sys.argv[2]}))' "$ADMIN_USER" "$ADMIN_PASS")" \
-  | grep -i '^token:' | tr -d '\r' | awk '{print $2}')
+# Secrets stay out of every argv (visible to all users in `ps`): the login
+# body goes to curl on stdin, the token header through a mode-600 file.
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+token=$(ADMIN_USER=$ADMIN_USER ADMIN_PASS=$ADMIN_PASS python3 -I -c \
+  'import json,os;print(json.dumps({"login_id":os.environ["ADMIN_USER"],"password":os.environ["ADMIN_PASS"]}))' \
+  | curl -si -X POST "$API/users/login" --data @- \
+  | { grep -i '^token:' || true; } | tr -d '\r' | awk '{print $2}')
 [ -n "$token" ] || { echo "login failed" >&2; exit 1; }
-auth=(-H "Authorization: Bearer $token")
+printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
+auth=(-H "@$tmp/auth")
 
 channel_id=$(curl -sf "${auth[@]}" "$API/teams/name/$TEAM/channels/name/$CHANNEL" | json_field id)
 
@@ -50,10 +58,8 @@ done
 echo "seeded $COUNT posts into $CHANNEL"
 
 [ "$IMAGES" -gt 0 ] || exit 0
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
 # Writes img<i>.png files with a colour gradient (stdlib only: zlib + struct).
-python3 -I - "$IMAGES" "$tmp" <<'PY'
+python3 -I - "$IMAGES" "$tmp" <<'PY' || { echo "PNG generation failed" >&2; exit 1; }
 import os, struct, sys, zlib
 k, out = int(sys.argv[1]), sys.argv[2]
 sizes = [(1600, 1200), (800, 600), (1200, 1600), (640, 480)]
@@ -74,6 +80,7 @@ for i in range(1, k + 1):
         f.write(png)
 PY
 for i in $(seq 1 "$IMAGES"); do
+  [ -s "$tmp/img$i.png" ] || { echo "PNG generation failed: img$i.png missing" >&2; exit 1; }
   file_id=$(curl -sf "${auth[@]}" -X POST "$API/files" \
     --form-string "channel_id=$channel_id" -F "files=@$tmp/img$i.png" \
     | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["file_infos"][0]["id"])')

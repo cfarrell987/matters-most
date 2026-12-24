@@ -79,7 +79,8 @@ impl Ingest {
     }
 }
 
-/// Decoded images by key, bounded by the bytes of `Ready` RGBA, with
+/// Decoded images by key, bounded by the bytes of `Ready` RGBA (except
+/// that the most recent entry is kept even if alone over the budget), with
 /// entries unused for longer than `stale_after` evicted by `sweep`.
 pub struct MediaCache {
     budget: usize,
@@ -202,8 +203,10 @@ impl MediaCache {
     }
 
     /// Drops least-recently-used `Ready` entries until within the budget.
+    /// The most recent always stays, even when it alone is over the budget:
+    /// evicting it would fetch it again every time it is shown.
     fn evict(&mut self) {
-        while self.used > self.budget {
+        while self.used > self.budget && self.order.len() > 1 {
             let Some(key) = self.order.first_key_value().map(|(_, k)| k.clone()) else {
                 break;
             };
@@ -298,6 +301,35 @@ mod tests {
         assert!(matches!(snap[&file("f")], MediaState::Ready(_)));
         // An evicted key can be wanted again.
         assert_eq!(cache.wanted(&[file("b")], t), [file("b")]);
+    }
+
+    #[test]
+    fn oversized_image_stays_cached() {
+        // 1600 bytes against an 800-byte budget.
+        let t = Instant::now();
+        let mut cache = MediaCache::new(800);
+        cache.wanted(&[file("big")], t);
+        cache.finish(file("big"), Ok(image(20, 20)), t);
+        // Kept as the most recent entry, so showing it again fetches nothing.
+        assert!(matches!(
+            cache.snapshot()[&file("big")],
+            MediaState::Ready(_)
+        ));
+        assert!(cache.wanted(&[file("big")], t).is_empty());
+        // The next image pushes it out: it is now the least recent.
+        cache.wanted(&[file("a")], t);
+        cache.finish(file("a"), Ok(image(10, 10)), t);
+        let snap = cache.snapshot();
+        assert!(!snap.contains_key(&file("big")), "{snap:?}");
+        assert!(matches!(snap[&file("a")], MediaState::Ready(_)));
+        assert_eq!(cache.used, 400);
+        // Another oversized one evicts `a` and stays itself.
+        cache.wanted(&[file("big2")], t);
+        cache.finish(file("big2"), Ok(image(30, 30)), t);
+        let snap = cache.snapshot();
+        assert!(!snap.contains_key(&file("a")), "{snap:?}");
+        assert!(matches!(snap[&file("big2")], MediaState::Ready(_)));
+        assert_eq!(cache.used, 3600);
     }
 
     #[test]

@@ -19,6 +19,9 @@ use super::Image;
 /// Largest width or height the full decode accepts.
 const MAX_SIDE: u32 = 16_384;
 
+/// `DecodeLimits::progressive_ceiling` by default: 1.5 GiB.
+const PROGRESSIVE_CEILING: u64 = 1536 * 1024 * 1024;
+
 /// Caps on what one decode may cost.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DecodeLimits {
@@ -26,12 +29,20 @@ pub(crate) struct DecodeLimits {
     pub(crate) max_pixels: u64,
     /// Most bytes the full-decode path may allocate.
     pub(crate) fallback_alloc: u64,
+    /// An explicit cap on a progressive JPEG sent to the full decode: its
+    /// DCT coefficients (2 bytes per sample) plus its output (1 byte per
+    /// sample), from the header. zune-jpeg zero-fills the coefficient planes
+    /// from the headers alone, outside `fallback_alloc` (which `image`
+    /// applies to the output buffer only), so without it a tiny file could
+    /// commit over 1.5 GB.
+    pub(crate) progressive_ceiling: u64,
 }
 
 impl DecodeLimits {
     pub(crate) const DEFAULT: DecodeLimits = DecodeLimits {
         max_pixels: 16_384 * 16_384,
         fallback_alloc: 512 * 1024 * 1024,
+        progressive_ceiling: PROGRESSIVE_CEILING,
     };
 }
 
@@ -155,10 +166,15 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
     }
     // A progressive JPEG keeps every DCT coefficient (2 bytes per sample) at
     // full size, whatever the scale. Past this bound (exact without chroma
-    // subsampling, an overestimate with it) the full decode decides.
-    if info.coding_process == CodingProcess::DctProgressive
-        && u64::from(width) * u64::from(height) * channels as u64 * 2 > limits.fallback_alloc
-    {
+    // subsampling, an overestimate with it) the full decode decides, unless
+    // its coefficients and output together pass the progressive ceiling.
+    let samples = u64::from(width) * u64::from(height) * channels as u64;
+    if info.coding_process == CodingProcess::DctProgressive && samples * 2 > limits.fallback_alloc {
+        if samples * 3 > limits.progressive_ceiling {
+            return Err(format!(
+                "{width}x{height} progressive JPEG exceeds the decode memory ceiling"
+            ));
+        }
         return full(bytes, max_w, max_h, limits);
     }
     let (out_w, out_h) = fit(width, height, max_w, max_h);
@@ -375,8 +391,8 @@ mod tests {
     use super::*;
 
     const SMALL_ALLOC: DecodeLimits = DecodeLimits {
-        max_pixels: DecodeLimits::DEFAULT.max_pixels,
         fallback_alloc: 1024 * 1024,
+        ..DecodeLimits::DEFAULT
     };
 
     const COLOUR: [u8; 4] = [10, 20, 30, 255];
@@ -630,6 +646,21 @@ mod tests {
             0,
             "progressive",
         );
+        // At the progressive ceiling exactly (18 KiB of coefficients plus
+        // 9 KiB of output) the full decode still runs; a byte under, the
+        // ceiling refuses it.
+        let at_ceiling = DecodeLimits {
+            progressive_ceiling: 64 * 48 * 3 * 3,
+            ..generous
+        };
+        let img = decode_with(PROGRESSIVE, 32, 24, at_ceiling).unwrap();
+        assert_eq!((img.width, img.height), (32, 24));
+        let under = DecodeLimits {
+            progressive_ceiling: 64 * 48 * 3 * 3 - 1,
+            ..generous
+        };
+        let err = decode_with(PROGRESSIVE, 32, 24, under).unwrap_err();
+        assert!(err.contains("ceiling"), "{err}");
         // Under a 4 KiB limit the full decode refuses it.
         let tiny = DecodeLimits {
             fallback_alloc: 4 * 1024,
@@ -640,6 +671,50 @@ mod tests {
         // Within the bound, jpeg-decoder decodes it at a reduced scale.
         let img = decode_with(PROGRESSIVE, 32, 24, DecodeLimits::DEFAULT).unwrap();
         assert_eq!((img.width, img.height), (32, 24));
+    }
+
+    /// SOI and a progressive SOF2 claiming `w` x `h` RGB, then nothing.
+    fn progressive_jpeg_claiming(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x11, 0x08];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[0x03, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        out
+    }
+
+    #[test]
+    fn progressive_ceiling_refuses_from_header() {
+        // Under the pixel cap, but 15000 x 15000 x 3 samples need 1.35 GB of
+        // coefficients plus 675 MB of output: past the 1.5 GiB ceiling.
+        const _: () = assert!(15_000 * 15_000 <= DecodeLimits::DEFAULT.max_pixels);
+        const _: () = assert!(15_000 * 15_000 * 3 * 3 > DecodeLimits::DEFAULT.progressive_ceiling);
+        let bytes = progressive_jpeg_claiming(15_000, 15_000);
+        let started = Instant::now();
+        let err = decode(&bytes, 800, 600).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(err.contains("ceiling"), "{err}");
+    }
+
+    #[test]
+    fn animated_gif_first_frame() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame};
+        let red = [200, 0, 0, 255];
+        let frame = |px: [u8; 4]| {
+            let img = RgbaImage::from_pixel(40, 30, image::Rgba(px));
+            Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(100, 1))
+        };
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut bytes);
+            encoder
+                .encode_frames([frame(red), frame([0, 0, 200, 255])])
+                .unwrap();
+        }
+        assert!(bytes.starts_with(b"GIF8"));
+        let img = decode(&bytes, 20, 15).unwrap();
+        assert_eq!((img.width, img.height), (20, 15));
+        assert!(img.rgba.chunks_exact(4).all(|px| px == red), "not frame 1");
     }
 
     #[test]
