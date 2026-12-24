@@ -3,6 +3,7 @@
 
 mod connection;
 mod effects;
+mod media;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -14,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::rich::MediaKey;
 use crate::session::{SavedSession, TokenStore};
 use crate::store::Store;
 use crate::view::{ConnState, SessionState, ViewModel, build_view};
@@ -43,6 +45,10 @@ pub enum Intent {
     WindowFocused(bool),
     /// Flip a sidebar category's collapsed flag (category id).
     ToggleCategory(String),
+    /// Fetch images for posts coming into view.
+    LoadMedia(Vec<MediaKey>),
+    /// Open the current team's channel with this `name`, if a member.
+    OpenChannelByName(String),
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -72,6 +78,8 @@ impl fmt::Debug for Intent {
             Intent::Logout => f.write_str("Logout"),
             Intent::WindowFocused(on) => f.debug_tuple("WindowFocused").field(on).finish(),
             Intent::ToggleCategory(id) => f.debug_tuple("ToggleCategory").field(id).finish(),
+            Intent::LoadMedia(keys) => f.debug_tuple("LoadMedia").field(keys).finish(),
+            Intent::OpenChannelByName(n) => f.debug_tuple("OpenChannelByName").field(n).finish(),
         }
     }
 }
@@ -171,6 +179,7 @@ enum Event {
     Intent(Intent),
     Ws(Box<Option<Result<WsEvent, ApiError>>>),
     Timer(TimerKind),
+    Media(media::Done),
     Shutdown,
 }
 
@@ -213,6 +222,7 @@ struct Engine {
     presence_at: Option<Instant>,
     view_throttle: Throttle<String>,
     unreads_throttle: Throttle<()>,
+    media: media::Media,
 }
 
 /// Waits for the next WebSocket event, or forever when there is no socket.
@@ -279,6 +289,7 @@ impl Engine {
             hello_seen: false,
             drops_before_hello: 0,
             presence_at: None,
+            media: media::Media::new(),
         }
     }
 
@@ -294,6 +305,7 @@ impl Engine {
                     None => Event::Shutdown,
                 },
                 ws = next_ws(&mut self.ws) => Event::Ws(Box::new(ws)),
+                Some(done) = self.media.rx.recv() => Event::Media(done),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
                 kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
                     Event::Timer(kind)
@@ -306,6 +318,7 @@ impl Engine {
                 Event::Intent(intent) => self.handle_intent(intent).await,
                 Event::Ws(event) => self.handle_ws(*event).await,
                 Event::Timer(kind) => self.timer_fired(kind).await,
+                Event::Media(done) => self.media.done(done),
                 Event::Shutdown => break,
             }
             self.emit();
@@ -340,6 +353,7 @@ impl Engine {
             self.error.as_deref(),
         );
         view.last_server = self.last_server.clone();
+        view.media = self.media.cache.snapshot();
         if self.last_view.as_ref() == Some(&view) {
             return;
         }
@@ -376,6 +390,7 @@ impl Engine {
         self.presence_at = None;
         self.view_throttle.clear();
         self.unreads_throttle.clear();
+        self.media.reset();
     }
 
     /// The token was rejected: clear it and ask for a new sign-in.
@@ -481,6 +496,8 @@ impl Engine {
             Intent::Logout => self.logout().await,
             Intent::WindowFocused(focused) => self.window_focused(focused).await,
             Intent::ToggleCategory(id) => self.toggle_category(id).await,
+            Intent::LoadMedia(keys) => self.load_media(&keys),
+            Intent::OpenChannelByName(name) => self.open_channel_by_name(&name).await,
         }
     }
 
@@ -665,6 +682,7 @@ impl Engine {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.media.cache.clear_failed();
         let result = async {
             self.show_channel(&client, channel_id).await?;
             self.fetch_missing_users(&client).await

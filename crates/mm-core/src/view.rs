@@ -1,10 +1,12 @@
 //! The immutable snapshot the UI renders.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use mm_api::ChannelType;
 
-use crate::rich::RichPost;
+use crate::media::MediaState;
+use crate::rich::{MediaKey, RichPost};
 use crate::sidebar::{
     Presence, SidebarSection, build_sidebar, current_team_badge, other_team_badge,
 };
@@ -73,6 +75,10 @@ pub struct ViewModel {
     pub error: Option<String>,
     /// Server URL to prefill on the login form (set by the engine).
     pub last_server: Option<String>,
+    /// Fetched images by key (set by the engine); a shared snapshot.
+    pub media: Arc<HashMap<MediaKey, MediaState>>,
+    /// The signed-in user's username; empty when signed out.
+    pub me_username: String,
 }
 
 /// Builds a snapshot from the store. Posts are those of the open channel, in
@@ -149,6 +155,12 @@ pub fn build_view(
         posts,
         error: error.map(str::to_string),
         last_server: None,
+        media: Arc::default(),
+        me_username: store
+            .me
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_default(),
     }
 }
 

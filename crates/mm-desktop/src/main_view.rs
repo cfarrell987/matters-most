@@ -432,6 +432,8 @@ mod tests {
             open_channel: Some("c1".into()),
             posts: vec![],
             error: None,
+            media: Default::default(),
+            me_username: String::new(),
         };
         assert_eq!(rows(&vm, &section).len(), 1);
     }

@@ -8,8 +8,8 @@ use mm_api::{
     SidebarCategory, Team, User, UserStatus, WsConfig,
 };
 use mm_core::{
-    Backoff, ChannelItem, ConnState, EngineConfig, Intent, MemoryStore, Output, Presence,
-    SavedSession, SessionState, SidebarSection, TokenStore, ViewModel, spawn,
+    Backoff, ChannelItem, ConnState, EngineConfig, Intent, MediaKey, MediaState, MemoryStore,
+    Output, Presence, SavedSession, SessionState, SidebarSection, TokenStore, ViewModel, spawn,
 };
 use serde_json::json;
 use support::{Step, WsScript, spawn_ws_server_seq};
@@ -1811,4 +1811,225 @@ async fn toggle_category_saves_onto_a_fresh_copy() {
     // The second PUT (collapsed: false) has no mock: it fails and reverts.
     let v = until_view(&mut rx, |v| v.error.is_some()).await;
     assert!(section(&v, "cat_chans").unwrap().collapsed);
+}
+
+/// A solid `width` x `height` PNG.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+fn png_response(width: u32, height: u32) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_raw(png(width, height), "image/png")
+}
+
+fn file_key(id: &str) -> MediaKey {
+    MediaKey::FilePreview(id.into())
+}
+
+fn media_of<'a>(v: &'a ViewModel, key: &MediaKey) -> Option<&'a MediaState> {
+    v.media.get(key)
+}
+
+/// The dimensions of `key` once it is `Ready`.
+fn ready_size(v: &ViewModel, key: &MediaKey) -> Option<(u32, u32)> {
+    match media_of(v, key) {
+        Some(MediaState::Ready(img)) => Some((img.width, img.height)),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn load_media_fetches_file_preview_and_reports_ready() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(png_response(1600, 1200))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/emoji/e1/image"))
+        .respond_with(png_response(128, 128))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert_eq!(v.me_username, "me");
+    let emoji = MediaKey::Emoji("e1".into());
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), emoji.clone()]))
+        .unwrap();
+    let v = until_view(&mut rx, |v| {
+        media_of(v, &file_key("f1")) == Some(&MediaState::Loading)
+    })
+    .await;
+    assert!(media_of(&v, &emoji).is_some());
+    let v = until_view(&mut rx, |v| {
+        ready_size(v, &file_key("f1")).is_some() && ready_size(v, &emoji).is_some()
+    })
+    .await;
+    // Pictures fit 800x600, custom emoji 64x64.
+    assert_eq!(ready_size(&v, &file_key("f1")), Some((800, 600)));
+    assert_eq!(ready_size(&v, &emoji), Some((64, 64)));
+}
+
+#[tokio::test]
+async fn load_media_failure_marks_failed() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f404/preview"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&h.server)
+        .await;
+    // HTML served as an image.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/fhtml/preview"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw("<html></html>", "image/png"))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let keys = [file_key("f404"), file_key("fhtml")];
+    tx.send(Intent::LoadMedia(keys.to_vec())).unwrap();
+    let v = until_view(&mut rx, |v| {
+        keys.iter()
+            .all(|k| media_of(v, k) == Some(&MediaState::Failed))
+    })
+    .await;
+    // A failure is a view state, not an error banner.
+    assert_eq!(v.error, None);
+}
+
+#[tokio::test]
+async fn duplicate_load_media_fetches_once() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    for id in ["f1", "f2"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v4/files/{id}/preview")))
+            .respond_with(png_response(4, 4))
+            .mount(&h.server)
+            .await;
+    }
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), file_key("f1")]))
+        .unwrap();
+    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("f1")).is_some()).await;
+    // Ready already: asking again fetches nothing. `f2` marks the point
+    // where the engine has handled this intent.
+    tx.send(Intent::LoadMedia(vec![file_key("f1"), file_key("f2")]))
+        .unwrap();
+    until_view(&mut rx, |v| ready_size(v, &file_key("f2")).is_some()).await;
+    let fetched = h
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/api/v4/files/f1/preview")
+        .count();
+    assert_eq!(fetched, 1);
+}
+
+#[tokio::test]
+async fn logout_drops_late_media_results() {
+    // One quiet socket per session.
+    let quiet = || WsScript::frames(vec![hello()], false);
+    let h = Harness::new(vec![quiet(), quiet()]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/logout"))
+        .respond_with(ok_json(json!({"status": "OK"})))
+        .mount(&h.server)
+        .await;
+    // The first session's fetch answers after it has signed out; the next
+    // session's fetch of the same key answers well after that.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .respond_with(png_response(1600, 1200).set_delay(Duration::from_millis(300)))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/files/f1/preview"))
+        .respond_with(png_response(64, 48).set_delay(Duration::from_millis(1500)))
+        .with_priority(2)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
+    wait_requests(&h.server, 1, |r| r.url.path() == "/api/v4/files/f1/preview").await;
+    tx.send(Intent::Logout).unwrap();
+    let v = until_view(&mut rx, |v| !logged_in(v)).await;
+    assert!(v.media.is_empty());
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::LoadMedia(vec![file_key("f1")])).unwrap();
+    // The old session's 800x600 result arrives while this one is loading
+    // and must not be taken for it.
+    let v = until_view(&mut rx, |v| ready_size(v, &file_key("f1")).is_some()).await;
+    assert_eq!(ready_size(&v, &file_key("f1")), Some((64, 48)));
+}
+
+#[tokio::test]
+async fn open_channel_by_name_opens_member_channel() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, loaded).await;
+    assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+    tx.send(Intent::OpenChannelByName("town square".into()))
+        .unwrap();
+    until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+    // Through the same path as `OpenChannel`: marked viewed on the server.
+    wait_requests(&h.server, 1, view_of("c_town")).await;
+}
+
+#[tokio::test]
+async fn open_channel_by_name_unknown_is_noop() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    // Matched by name, not by id or display name.
+    for name in ["nope", "c_aaa", "Town Square"] {
+        tx.send(Intent::OpenChannelByName(name.into())).unwrap();
+    }
+    // A marker: everything before it has been handled.
+    tx.send(Intent::OpenChannel("c_town".into())).unwrap();
+    let (_, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if v.open_channel.as_deref() == Some("c_town")),
+    )
+    .await;
+    for out in seen {
+        if let Output::View(v) = out {
+            assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+            assert_eq!(v.error, None);
+        }
+    }
 }

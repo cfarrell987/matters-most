@@ -81,6 +81,8 @@ fn starting_view() -> ViewModel {
         open_channel: None,
         posts: Vec::new(),
         error: None,
+        media: Default::default(),
+        me_username: String::new(),
     }
 }
 

@@ -16,6 +16,7 @@ pulldown-cmark.workspace = true
 linkify.workspace = true
 emojis.workspace = true
 syntect.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true
