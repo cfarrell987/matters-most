@@ -119,19 +119,65 @@ pub fn heading_size(level: u8) -> f32 {
     }
 }
 
+/// Colour of a token on the code block background (`background.weak`).
+/// Each class keeps its hue but is pulled toward the text colour until it
+/// reads clearly, so light and dark themes both stay legible.
 pub fn token_color(class: TokenClass, palette: &Extended) -> Color {
-    match class {
+    let hue = match class {
         TokenClass::Keyword => palette.primary.strong.color,
         TokenClass::String => palette.success.base.color,
-        TokenClass::Comment => Color {
-            a: 0.6,
-            ..palette.background.strong.text
-        },
+        TokenClass::Comment => palette.background.strong.text,
         TokenClass::Number => palette.warning.base.color,
         TokenClass::Type => palette.primary.base.color,
         TokenClass::Function => palette.danger.base.color,
-        TokenClass::Punctuation | TokenClass::Plain => palette.background.base.text,
+        TokenClass::Punctuation | TokenClass::Plain => return palette.background.base.text,
+    };
+    let min = if class == TokenClass::Comment {
+        3.5
+    } else {
+        4.5
+    };
+    legible(
+        hue,
+        palette.background.base.text,
+        palette.background.weak.color,
+        min,
+    )
+}
+
+fn luminance(c: Color) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio of two opaque colours.
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Mixes `color` toward `toward` in steps until it contrasts with `bg` by
+/// at least `min`.
+fn legible(color: Color, toward: Color, bg: Color, min: f32) -> Color {
+    let mut out = color;
+    for step in 1..=10 {
+        if contrast(out, bg) >= min {
+            break;
+        }
+        let t = step as f32 / 10.0;
+        out = Color::from_rgb(
+            color.r + (toward.r - color.r) * t,
+            color.g + (toward.g - color.g) * t,
+            color.b + (toward.b - color.b) * t,
+        );
     }
+    out
 }
 
 /// Target of a click inside rich text.

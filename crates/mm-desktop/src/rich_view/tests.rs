@@ -56,24 +56,13 @@ fn heading_sizes() {
 }
 
 #[test]
-fn token_colors_use_palette_slots() {
+fn plain_tokens_use_the_text_colour() {
     let p = Extended::generate(iced::theme::Palette::LIGHT);
-    assert_eq!(token_color(TokenClass::Keyword, &p), p.primary.strong.color);
-    assert_eq!(token_color(TokenClass::String, &p), p.success.base.color);
-    assert_eq!(token_color(TokenClass::Number, &p), p.warning.base.color);
-    assert_eq!(token_color(TokenClass::Type, &p), p.primary.base.color);
-    assert_eq!(token_color(TokenClass::Function, &p), p.danger.base.color);
     assert_eq!(token_color(TokenClass::Plain, &p), p.background.base.text);
     assert_eq!(
         token_color(TokenClass::Punctuation, &p),
         p.background.base.text
     );
-    let c = token_color(TokenClass::Comment, &p);
-    assert_eq!(c.a, 0.6);
-    assert_eq!((c.r, c.g, c.b), {
-        let t = p.background.strong.text;
-        (t.r, t.g, t.b)
-    });
 }
 
 #[test]
@@ -204,4 +193,25 @@ fn post_body_builds_every_block_kind() {
     let handles = ImageHandles::default();
     let theme = iced::Theme::Dark;
     let _ = post_body(&post, &vm, &handles, &theme);
+}
+
+#[test]
+fn token_colors_contrast_with_the_code_background() {
+    use TokenClass::*;
+    for theme in [Theme::Light, Theme::Dark] {
+        let p = theme.extended_palette();
+        for class in [
+            Keyword,
+            String,
+            Comment,
+            Number,
+            Type,
+            Function,
+            Punctuation,
+            Plain,
+        ] {
+            let ratio = contrast(token_color(class, p), p.background.weak.color);
+            assert!(ratio >= 3.0, "{theme:?} {class:?}: {ratio:.2}");
+        }
+    }
 }

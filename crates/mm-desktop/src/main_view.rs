@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
+use iced::widget::text::Wrapping;
 use iced::widget::{
     Space, button, column, container, row, rule, scrollable, sensor, stack, text, text_input,
 };
@@ -15,7 +16,7 @@ use crate::app::Message;
 use crate::rich_view::{ImageHandles, post_body};
 use crate::virtual_list::{Measured, Slot, anticipate_for, plan_ranges};
 
-const TEAM_COLUMN_WIDTH: f32 = 56.0;
+const TEAM_COLUMN_WIDTH: f32 = 64.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
 /// Within this relative distance of the top, scrolling asks for older posts.
 const TOP_THRESHOLD: f32 = 0.02;
@@ -111,9 +112,14 @@ fn bold() -> Font {
 }
 
 fn pill<'a>(label: String) -> Element<'a, Message> {
-    container(text(label).size(12).style(|theme: &Theme| text::Style {
-        color: Some(theme.extended_palette().danger.base.text),
-    }))
+    container(
+        text(label)
+            .size(12)
+            .wrapping(Wrapping::None)
+            .style(|theme: &Theme| text::Style {
+                color: Some(theme.extended_palette().danger.base.text),
+            }),
+    )
     .padding([0, 6])
     .style(|theme: &Theme| {
         container::Style::default()
@@ -191,28 +197,35 @@ fn team_button<'a>(vm: &'a ViewModel, team: &'a TeamItem) -> Element<'a, Message
     let initials = text(initials(&team.display_name))
         .align_x(Center)
         .width(Fill);
-    // The badge sits in the top-right corner, outside the initials.
-    let badge: Option<Element<'a, Message>> = match mention_pill_text(team.mentions) {
-        Some(label) => Some(pill(label)),
-        None => team.unread.then(|| text("●").size(8).into()),
-    };
-    let content: Element<'a, Message> = match badge {
-        Some(badge) => stack![
-            container(initials).padding([0, 8]),
-            container(badge).width(Fill).align_x(Right).align_y(Top)
-        ]
-        .into(),
-        None => initials.into(),
-    };
-    button(content)
+    let team_id = team.id.clone();
+    let main = button(initials)
         .width(Fill)
         .style(if current {
             button::primary
         } else {
             button::secondary
         })
-        .on_press(Message::TeamClicked(team.id.clone()))
-        .into()
+        .on_press(Message::TeamClicked(team_id));
+    // The button is inset so its outer corner is free for the badge, which
+    // overlaps the corner and edge only, never the initials.
+    let base = container(main).padding(iced::Padding {
+        top: 8.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 0.0,
+    });
+    let badge: Option<Element<'a, Message>> = match mention_pill_text(team.mentions) {
+        Some(label) => Some(pill(label)),
+        None => team.unread.then(|| text("●").size(8).into()),
+    };
+    match badge {
+        Some(badge) => stack![
+            base,
+            container(badge).width(Fill).align_x(Right).align_y(Top)
+        ]
+        .into(),
+        None => base.into(),
+    }
 }
 
 fn teams(vm: &ViewModel) -> Element<'_, Message> {
@@ -232,16 +245,22 @@ fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, M
             .width(Length::Fixed(14.0))
             .into()
     };
-    let mut label = text(truncate_label(&channel.label, LABEL_MAX_CHARS));
+    let mut label = text(truncate_label(&channel.label, LABEL_MAX_CHARS))
+        .wrapping(Wrapping::None)
+        .width(Fill);
     if row_bold(channel.unread, channel.muted) {
         label = label.font(bold());
     }
     if channel.muted && !open {
         label = label.style(text::secondary);
     }
-    let mut content = row![prefix, label].spacing(6).align_y(Center);
+    // The label takes the remaining width and is clipped; the pill keeps its
+    // full size.
+    let mut content = row![prefix, container(label).width(Fill).clip(true)]
+        .spacing(6)
+        .align_y(Center);
     if let Some(p) = mention_pill_text(channel.mentions) {
-        content = content.push(Space::new().width(Fill)).push(pill(p));
+        content = content.push(pill(p));
     }
     button(content)
         .width(Fill)
