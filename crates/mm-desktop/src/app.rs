@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 use iced::theme::{Base, Mode};
@@ -27,12 +28,14 @@ pub struct App {
     in_flight: Option<String>,
     /// Set after `LoadOlder` is sent; cleared by the next `View`.
     load_older_pending: bool,
-    /// Inbox length when `LoadMoreThreads` was last sent: one request per
-    /// page. A failed request is retried once the inbox changes.
-    threads_requested_at: Option<usize>,
-    /// The reply being written in the thread pane, and the root it is for.
-    thread_draft: String,
-    thread_draft_root: Option<String>,
+    /// Inbox length when `LoadMoreThreads` was last sent, and when: one
+    /// request per page. A failed one brings no page, so scrolling asks
+    /// again after [`THREADS_RETRY`].
+    threads_requested_at: Option<(usize, Instant)>,
+    /// Replies being written in the thread pane, by root (never empty).
+    thread_drafts: HashMap<String, String>,
+    /// The clock (replaced in tests).
+    now: fn() -> Instant,
     /// Root and text of the reply the engine is sending.
     thread_in_flight: Option<(String, String)>,
     /// Error from the last failed send, shown in the footer.
@@ -247,6 +250,9 @@ impl fmt::Debug for Message {
 /// report arrives long before a session is up.
 const FALLBACK_THEME: Theme = Theme::Light;
 
+/// How long a `LoadMoreThreads` that brought no page blocks asking again.
+const THREADS_RETRY: Duration = Duration::from_secs(2);
+
 fn starting_view() -> ViewModel {
     ViewModel {
         session: SessionState::Starting,
@@ -278,8 +284,8 @@ impl App {
             in_flight: None,
             load_older_pending: false,
             threads_requested_at: None,
-            thread_draft: String::new(),
-            thread_draft_root: None,
+            thread_drafts: HashMap::new(),
+            now: Instant::now,
             thread_in_flight: None,
             send_error: None,
             focused: true,
@@ -323,11 +329,11 @@ impl App {
                 root_id: Some(root),
             }) => {
                 self.send_error = None;
+                // Keep anything typed while the send was in flight.
                 if let Some((_, text)) = self.thread_in_flight.take_if(|(r, _)| *r == root)
-                    && self.thread_draft_root.as_deref() == Some(root.as_str())
-                    && self.thread_draft == text
+                    && self.thread_drafts.get(&root) == Some(&text)
                 {
-                    self.thread_draft.clear();
+                    self.thread_drafts.remove(&root);
                 }
             }
             Message::Engine(Output::SendFailed {
@@ -337,11 +343,8 @@ impl App {
             }) => {
                 self.thread_in_flight = None;
                 self.send_error = Some(error);
-                if self.thread_draft_root.as_deref() == Some(root.as_str())
-                    && self.thread_draft.is_empty()
-                {
-                    self.thread_draft = text;
-                }
+                // Back into its own thread's draft, open or not, if empty.
+                self.thread_drafts.entry(root).or_insert(text);
             }
             Message::Engine(Output::SendOk { root_id: None }) => {
                 self.send_error = None;
@@ -447,9 +450,12 @@ impl App {
             Message::ShowThreads => self.send(Intent::ShowThreads),
             Message::LoadMoreThreads => {
                 if let Some(threads) = &self.view.threads_view {
-                    let len = threads.items.len();
-                    if threads.has_more && self.threads_requested_at != Some(len) {
-                        self.threads_requested_at = Some(len);
+                    let (len, now) = (threads.items.len(), (self.now)());
+                    let again = |&(asked, at): &(usize, Instant)| {
+                        asked != len || now.duration_since(at) >= THREADS_RETRY
+                    };
+                    if threads.has_more && self.threads_requested_at.as_ref().is_none_or(again) {
+                        self.threads_requested_at = Some((len, now));
                         self.send(Intent::LoadMoreThreads);
                     }
                 }
@@ -462,11 +468,26 @@ impl App {
                     self.send(Intent::SetReplyMode(mode));
                 }
             }
-            Message::ThreadDraftChanged(s) => self.thread_draft = s,
+            Message::ThreadDraftChanged(s) => {
+                if let Some(pane) = &self.view.thread_pane {
+                    if s.is_empty() {
+                        self.thread_drafts.remove(&pane.root_id);
+                    } else {
+                        self.thread_drafts.insert(pane.root_id.clone(), s);
+                    }
+                }
+            }
             Message::SubmitReply => self.submit_reply(),
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    /// The open thread's reply draft.
+    fn thread_draft(&self) -> &str {
+        let pane = self.view.thread_pane.as_ref();
+        pane.and_then(|p| self.thread_drafts.get(&p.root_id))
+            .map_or("", String::as_str)
     }
 
     fn list_mut(&mut self, pane: bool) -> &mut ListState {
@@ -576,8 +597,7 @@ impl App {
             self.draft.clear();
             self.in_flight = None;
             self.send_error = None;
-            self.thread_draft.clear();
-            self.thread_draft_root = None;
+            self.thread_drafts.clear();
             self.thread_in_flight = None;
         }
         if old.open_channel != new.open_channel {
@@ -605,12 +625,6 @@ impl App {
                 self.thread_list
                     .invalidate(pane_posts(&new), &old.media, &new.media),
             );
-        }
-        if let Some(root) = new_root
-            && self.thread_draft_root.as_ref() != Some(&root)
-        {
-            self.thread_draft.clear();
-            self.thread_draft_root = Some(root);
         }
         self.sync_list_width();
         if !wanted.is_empty() {
@@ -660,7 +674,7 @@ impl App {
     fn submit_reply(&mut self) {
         if self.thread_in_flight.is_some()
             || self.intents.is_none()
-            || self.thread_draft.trim().is_empty()
+            || self.thread_draft().trim().is_empty()
         {
             return;
         }
@@ -671,11 +685,12 @@ impl App {
             return;
         };
         let root_id = pane.root_id.clone();
+        let text = self.thread_draft().to_string();
         self.send_error = None;
-        self.thread_in_flight = Some((root_id.clone(), self.thread_draft.clone()));
+        self.thread_in_flight = Some((root_id.clone(), text.clone()));
         self.send(Intent::Send {
             channel_id,
-            text: self.thread_draft.clone(),
+            text,
             root_id: Some(root_id),
         });
     }
@@ -707,7 +722,7 @@ impl App {
                 draft: &self.draft,
                 sending: self.in_flight.is_some(),
                 send_error: self.send_error.as_deref(),
-                thread_draft: &self.thread_draft,
+                thread_draft: self.thread_draft(),
                 replying: self.thread_in_flight.is_some(),
                 images: &self.images,
                 theme: self.theme.as_ref().unwrap_or(&FALLBACK_THEME),

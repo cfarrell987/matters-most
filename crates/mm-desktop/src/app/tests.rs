@@ -957,16 +957,16 @@ fn reply_submit_sends_send_with_root() {
     // In flight: a second submit sends nothing, and the text stays.
     let _ = app.update(Message::SubmitReply);
     assert!(rx.try_recv().is_err());
-    assert_eq!(app.thread_draft, "hi");
+    assert_eq!(app.thread_draft(), "hi");
     // A channel send finishing leaves the reply alone.
     let _ = app.update(Message::Engine(Output::SendOk { root_id: None }));
-    assert_eq!(app.thread_draft, "hi");
+    assert_eq!(app.thread_draft(), "hi");
     assert_eq!(app.draft, "channel text");
     // This root's send finishing clears it.
     let _ = app.update(Message::Engine(Output::SendOk {
         root_id: Some("r1".into()),
     }));
-    assert_eq!(app.thread_draft, "");
+    assert_eq!(app.thread_draft(), "");
     assert_eq!(app.draft, "channel text");
     assert!(app.thread_in_flight.is_none());
 }
@@ -996,7 +996,7 @@ fn reply_failed_restores_thread_draft_only() {
         text: "hi".into(),
         error: "boom".into(),
     }));
-    assert_eq!(app.thread_draft, "hi");
+    assert_eq!(app.thread_draft(), "hi");
     assert_eq!(app.draft, "");
     assert_eq!(app.send_error.as_deref(), Some("boom"));
     assert!(app.thread_in_flight.is_none());
@@ -1007,7 +1007,7 @@ fn reply_failed_restores_thread_draft_only() {
         text: "hi".into(),
         error: "boom".into(),
     }));
-    assert_eq!(app.thread_draft, "newer");
+    assert_eq!(app.thread_draft(), "newer");
     // A failed channel send never lands in the reply draft.
     let _ = app.update(Message::ThreadDraftChanged(String::new()));
     let _ = app.update(Message::Engine(Output::SendFailed {
@@ -1015,22 +1015,57 @@ fn reply_failed_restores_thread_draft_only() {
         text: "channel".into(),
         error: "boom".into(),
     }));
-    assert_eq!(app.thread_draft, "");
+    assert_eq!(app.thread_draft(), "");
     assert_eq!(app.draft, "channel");
 }
 
 #[test]
-fn thread_draft_cleared_when_other_root_opens() {
+fn thread_draft_kept_per_root() {
     let (mut app, _rx) = app_with(with_pane(logged_in_view(), "r1"));
     let _ = app.update(Message::ThreadDraftChanged("draft".into()));
     // Closing and reopening the same thread keeps it.
     deliver_view(&mut app, logged_in_view());
-    assert_eq!(app.thread_draft, "draft");
     deliver_view(&mut app, with_pane(logged_in_view(), "r1"));
-    assert_eq!(app.thread_draft, "draft");
-    // Another root starts empty.
+    assert_eq!(app.thread_draft(), "draft");
+    // Another root has its own draft.
     deliver_view(&mut app, with_pane(logged_in_view(), "r2"));
-    assert_eq!(app.thread_draft, "");
+    assert_eq!(app.thread_draft(), "");
+    let _ = app.update(Message::ThreadDraftChanged("other".into()));
+    deliver_view(&mut app, with_pane(logged_in_view(), "r1"));
+    assert_eq!(app.thread_draft(), "draft");
+    deliver_view(&mut app, with_pane(logged_in_view(), "r2"));
+    assert_eq!(app.thread_draft(), "other");
+    // An emptied draft is dropped.
+    let _ = app.update(Message::ThreadDraftChanged(String::new()));
+    assert!(!app.thread_drafts.contains_key("r2"));
+}
+
+#[test]
+fn reply_outcome_lands_in_its_roots_draft_after_switching() {
+    let (mut app, _rx) = app_with(with_pane(logged_in_view(), "r1"));
+    let _ = app.update(Message::ThreadDraftChanged("hi".into()));
+    let _ = app.update(Message::SubmitReply);
+    let _ = app.update(Message::ThreadDraftChanged(String::new()));
+    deliver_view(&mut app, with_pane(logged_in_view(), "r2"));
+    let _ = app.update(Message::Engine(Output::SendFailed {
+        root_id: Some("r1".into()),
+        text: "hi".into(),
+        error: "boom".into(),
+    }));
+    // Not in the open thread's draft, but kept for its own.
+    assert_eq!(app.thread_draft(), "");
+    deliver_view(&mut app, with_pane(logged_in_view(), "r1"));
+    assert_eq!(app.thread_draft(), "hi");
+
+    // A send finishing after a switch clears its own root's draft only.
+    let _ = app.update(Message::SubmitReply);
+    deliver_view(&mut app, with_pane(logged_in_view(), "r2"));
+    let _ = app.update(Message::ThreadDraftChanged("other".into()));
+    let _ = app.update(Message::Engine(Output::SendOk {
+        root_id: Some("r1".into()),
+    }));
+    assert_eq!(app.thread_draft(), "other");
+    assert!(!app.thread_drafts.contains_key("r1"));
 }
 
 #[test]
@@ -1101,6 +1136,39 @@ fn load_more_threads_sent_once_per_page() {
     // Nothing more to load.
     deliver_view(&mut app, inbox(5, false));
     let _ = app.update(Message::LoadMoreThreads);
+    assert!(rx.try_recv().is_err());
+}
+
+thread_local! {
+    static CLOCK_BASE: std::time::Instant = std::time::Instant::now();
+    static CLOCK_OFFSET: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
+}
+
+fn fake_now() -> std::time::Instant {
+    CLOCK_BASE.with(|base| *base) + CLOCK_OFFSET.with(|o| o.get())
+}
+
+fn advance(ms: u64) {
+    CLOCK_OFFSET.with(|o| o.set(o.get() + std::time::Duration::from_millis(ms)));
+}
+
+#[test]
+fn load_more_threads_retried_after_a_failed_request() {
+    let (mut app, mut rx) = app_with(inbox(2, true));
+    app.now = fake_now;
+    let _ = app.update(Message::LoadMoreThreads);
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadMoreThreads)));
+    // The request failed: no page arrives. Soon after, nothing is resent.
+    advance(1_000);
+    let _ = app.update(Message::LoadMoreThreads);
+    assert!(rx.try_recv().is_err());
+    // A while later, scrolling asks again, once.
+    advance(1_500);
+    let _ = app.update(Message::LoadMoreThreads);
+    let _ = app.update(Message::LoadMoreThreads);
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadMoreThreads)));
     assert!(rx.try_recv().is_err());
 }
 
