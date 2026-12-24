@@ -226,6 +226,11 @@ fn starting_view() -> ViewModel {
         error: None,
         media: Default::default(),
         me_username: String::new(),
+        reply_mode: mm_core::ReplyMode::Inline,
+        reply_mode_scope: mm_core::ModeScope::ThisApp,
+        thread_pane: None,
+        threads_view: None,
+        threads_entry: None,
     }
 }
 
@@ -1038,6 +1043,9 @@ mod tests {
                 body: Arc::new(body),
                 continuation: false,
                 is_system: false,
+                root_id: String::new(),
+                thread: None,
+                reply_to: None,
             }],
             media: Arc::new(media.into_iter().collect()),
             ..logged_in_view()

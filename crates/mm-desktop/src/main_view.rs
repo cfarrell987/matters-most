@@ -587,6 +587,11 @@ mod tests {
             error: None,
             media: Default::default(),
             me_username: String::new(),
+            reply_mode: mm_core::ReplyMode::Inline,
+            reply_mode_scope: mm_core::ModeScope::ThisApp,
+            thread_pane: None,
+            threads_view: None,
+            threads_entry: None,
         };
         assert_eq!(rows(&vm, &section).len(), 1);
     }
