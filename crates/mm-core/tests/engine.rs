@@ -3,18 +3,21 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mm_api::{Channel, ChannelType, Post, PostList, Team, User, WsConfig};
+use mm_api::{
+    CategoryType, Channel, ChannelMember, ChannelType, Post, PostList, SidebarCategories,
+    SidebarCategory, Team, User, UserStatus, WsConfig,
+};
 use mm_core::{
-    Backoff, ConnState, EngineConfig, Intent, MemoryStore, Output, SavedSession, SessionState,
-    TokenStore, ViewModel, spawn,
+    Backoff, ChannelItem, ConnState, EngineConfig, Intent, MemoryStore, Output, Presence,
+    SavedSession, SessionState, SidebarSection, TokenStore, ViewModel, spawn,
 };
 use serde_json::json;
 use support::{Step, WsScript, spawn_ws_server_seq};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use url::Url;
-use wiremock::matchers::{body_json, header, method, path, query_param};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const TOKEN: &str = "tok-123";
 const EXPIRED: &str = "Session expired, please sign in again";
@@ -63,9 +66,93 @@ fn ok_json(v: impl serde::Serialize) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(v)
 }
 
-/// Mounts teams (Zed, Acme), Acme's channels, page 0 of Off-Topic, users/ids.
+fn channel(id: &str, name: &str, kind: ChannelType) -> Channel {
+    Channel {
+        id: id.into(),
+        team_id: "t_acme".into(),
+        kind,
+        display_name: name.into(),
+        name: name.to_lowercase(),
+        ..Default::default()
+    }
+}
+
+fn workspace_channels() -> Vec<Channel> {
+    vec![
+        channel("c_town", "Town Square", ChannelType::Open),
+        channel("c_aaa", "Aaa secret", ChannelType::Private),
+        channel("c_off", "Off-Topic", ChannelType::Open),
+    ]
+}
+
+/// A DM between me and `other`, listed by no team in particular.
+fn dm(id: &str, other: &str) -> Channel {
+    Channel {
+        id: id.into(),
+        kind: ChannelType::Direct,
+        name: format!("{other}__u_me"),
+        ..Default::default()
+    }
+}
+
+fn member(channel_id: &str) -> ChannelMember {
+    ChannelMember {
+        channel_id: channel_id.into(),
+        user_id: "u_me".into(),
+        ..Default::default()
+    }
+}
+
+fn category(id: &str, kind: CategoryType, title: &str, ids: &[&str]) -> SidebarCategory {
+    SidebarCategory {
+        id: id.into(),
+        user_id: "u_me".into(),
+        team_id: "t_acme".into(),
+        kind,
+        display_name: title.into(),
+        channel_ids: ids.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+fn categories(cats: Vec<SidebarCategory>) -> SidebarCategories {
+    SidebarCategories {
+        order: cats.iter().map(|c| c.id.clone()).collect(),
+        categories: cats,
+    }
+}
+
+/// Channels (manual order: Off-Topic, Town Square, Aaa secret) and an empty
+/// Direct Messages category.
+fn workspace_categories(dms: &[&str]) -> SidebarCategories {
+    let mut dm_cat = category(
+        "cat_dms",
+        CategoryType::DirectMessages,
+        "Direct Messages",
+        dms,
+    );
+    dm_cat.sorting = "recent".into();
+    categories(vec![
+        category(
+            "cat_chans",
+            CategoryType::Channels,
+            "Channels",
+            &["c_off", "c_town", "c_aaa"],
+        ),
+        dm_cat,
+    ])
+}
+
+const CATEGORIES_PATH: &str = "/api/v4/users/u_me/teams/t_acme/channels/categories";
+const VIEW_PATH: &str = "/api/v4/channels/members/me/view";
+const STATUS_PATH: &str = "/api/v4/users/status/ids";
+
+/// Mounts teams (Zed, Acme), Acme's channels, members and categories, page 0
+/// of Off-Topic, users/ids, and empty config, preferences, unreads, statuses,
+/// view and catch-up answers. All at low priority so tests can override them.
 async fn mount_workspace(server: &MockServer) {
-    Mock::given(method("GET"))
+    let low = |m: Mock| m.with_priority(10);
+    low(Mock::given(method("GET"))
         .and(path("/api/v4/users/me/teams"))
         .respond_with(ok_json(vec![
             Team {
@@ -78,40 +165,130 @@ async fn mount_workspace(server: &MockServer) {
                 display_name: "Acme".into(),
                 ..Default::default()
             },
-        ]))
-        .mount(server)
-        .await;
-    let channel = |id: &str, name: &str, kind| Channel {
-        id: id.into(),
-        team_id: "t_acme".into(),
-        kind,
-        display_name: name.into(),
-        name: name.to_lowercase(),
-        ..Default::default()
-    };
-    Mock::given(method("GET"))
+        ])))
+    .mount(server)
+    .await;
+    low(Mock::given(method("GET"))
         .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(workspace_channels())))
+    .mount(server)
+    .await;
+    low(Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels/members"))
         .respond_with(ok_json(vec![
-            channel("c_town", "Town Square", ChannelType::Open),
-            channel("c_aaa", "Aaa secret", ChannelType::Private),
-            channel("c_off", "Off-Topic", ChannelType::Open),
-        ]))
+            member("c_town"),
+            member("c_aaa"),
+            member("c_off"),
+        ])))
+    .mount(server)
+    .await;
+    low(Mock::given(method("GET"))
+        .and(path(CATEGORIES_PATH))
+        .respond_with(ok_json(workspace_categories(&[]))))
+    .mount(server)
+    .await;
+    low(Mock::given(method("GET"))
+        .and(path("/api/v4/config/client"))
+        .respond_with(ok_json(json!({"CollapsedThreads": "disabled"}))))
+    .mount(server)
+    .await;
+    for p in [
+        "/api/v4/users/me/preferences",
+        "/api/v4/users/me/teams/unread",
+    ] {
+        low(Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ok_json(json!([]))))
         .mount(server)
         .await;
-    Mock::given(method("GET"))
+    }
+    low(Mock::given(method("POST"))
+        .and(path(STATUS_PATH))
+        .respond_with(ok_json(json!([]))))
+    .mount(server)
+    .await;
+    low(Mock::given(method("POST"))
+        .and(path(VIEW_PATH))
+        .respond_with(ok_json(json!({"status": "OK"}))))
+    .mount(server)
+    .await;
+    low(Mock::given(method("GET"))
         .and(path("/api/v4/channels/c_off/posts"))
         .and(query_param("page", "0"))
-        .respond_with(ok_json(post_list(&[post("p1", "u_alice", 100, "hello")])))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
+        .respond_with(ok_json(post_list(&[post("p1", "u_alice", 100, "hello")]))))
+    .mount(server)
+    .await;
+    // Catch-up for any channel: nothing new.
+    low(Mock::given(method("GET"))
+        .and(|r: &Request| r.url.query_pairs().any(|(k, _)| k == "since"))
+        .respond_with(ok_json(PostList::default())))
+    .mount(server)
+    .await;
+    low(Mock::given(method("POST"))
         .and(path("/api/v4/users/ids"))
         .respond_with(ok_json(vec![
             user("u_alice", "alice"),
             user("u_bob", "bob"),
-        ]))
+        ])))
+    .mount(server)
+    .await;
+}
+
+/// Mounts page 0 of `channel` as empty.
+async fn mount_empty_page(server: &MockServer, channel: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v4/channels/{channel}/posts")))
+        .and(query_param("page", "0"))
+        .respond_with(ok_json(PostList::default()))
         .mount(server)
         .await;
+}
+
+/// Polls until `server` has received at least `n` requests matching `pred`;
+/// panics after 5 s.
+async fn wait_requests(server: &MockServer, n: usize, pred: impl Fn(&Request) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| pred(r))
+            .count();
+        if got >= n {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "only {got} of {n} requests"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A `channels/members/me/view` request for `channel`.
+fn view_of(channel: &'static str) -> impl Fn(&Request) -> bool {
+    move |r| {
+        r.url.path() == VIEW_PATH
+            && serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["channel_id"]
+                == channel
+    }
+}
+
+fn frame(event: &str, data: serde_json::Value, broadcast: serde_json::Value) -> String {
+    json!({"event": event, "data": data, "broadcast": broadcast, "seq": 2}).to_string()
+}
+
+fn find_item<'a>(v: &'a ViewModel, id: &str) -> Option<&'a ChannelItem> {
+    v.sections
+        .iter()
+        .flat_map(|s| &s.channels)
+        .find(|c| c.id == id)
+}
+
+fn section<'a>(v: &'a ViewModel, id: &str) -> Option<&'a SidebarSection> {
+    v.sections.iter().find(|s| s.id == id)
 }
 
 async fn mount_login_ok(server: &MockServer) {
@@ -158,14 +335,26 @@ impl Harness {
         Harness::new(vec![WsScript::frames(vec![hello()], false)]).await
     }
 
+    fn config(&self) -> EngineConfig {
+        let mut config = EngineConfig::new(Arc::new(self.store.clone()));
+        config.backoff = self.backoff;
+        config.ws = self.ws;
+        config.ws_url_override = Some(self.ws_url.clone());
+        // No throttling, so every mark-as-read reaches the server at once.
+        config.mark_viewed_interval = Duration::ZERO;
+        config.team_unreads_interval = Duration::ZERO;
+        config
+    }
+
     fn start(&self) -> (UnboundedSender<Intent>, UnboundedReceiver<Output>) {
-        spawn(EngineConfig {
-            token_store: Arc::new(self.store.clone()),
-            page_size: 60,
-            backoff: self.backoff,
-            ws: self.ws,
-            ws_url_override: Some(self.ws_url.clone()),
-        })
+        self.start_with(self.config())
+    }
+
+    fn start_with(
+        &self,
+        config: EngineConfig,
+    ) -> (UnboundedSender<Intent>, UnboundedReceiver<Output>) {
+        spawn(config)
     }
 
     fn save_session(&self) {
@@ -360,6 +549,7 @@ async fn resume_with_saved_token_skips_login() {
     let (out, seen) = until(&mut rx, |o| matches!(o, Output::View(v) if loaded(v))).await;
     let Output::View(v) = out else { unreachable!() };
     assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+    assert_eq!(v.last_server, Some(h.server.uri()));
     assert!(!seen.iter().any(|o| matches!(
         o,
         Output::View(v) if matches!(v.session, SessionState::LoggedOut { .. } | SessionState::LoggingIn)
@@ -435,6 +625,14 @@ async fn reconnect_catches_up_missed_posts() {
     .await;
     mount_login_ok(&h.server).await;
     mount_workspace(&h.server).await;
+    // The first hello catches up the startup gap: nothing missed yet.
+    mount_since_once(
+        &h.server,
+        "c_off",
+        100,
+        &[post("p1", "u_alice", 100, "hello")],
+    )
+    .await;
     let missed = post("p_missed", "u_bob", 300, "while you were away");
     Mock::given(method("GET"))
         .and(path("/api/v4/channels/c_off/posts"))
@@ -584,6 +782,8 @@ async fn logout_clears_token_and_state() {
     assert!(v.teams.is_empty() && v.sections.is_empty() && v.posts.is_empty());
     assert_eq!(v.open_channel, None);
     assert_eq!(h.store.load(), None);
+    // Kept so the login form can prefill it.
+    assert_eq!(v.last_server, Some(format!("{}/", h.server.uri())));
 }
 
 fn gate() -> (oneshot::Sender<()>, Step) {
@@ -641,6 +841,17 @@ async fn mount_since(server: &MockServer, channel: &str, since: i64, posts: &[Po
         .and(path(format!("/api/v4/channels/{channel}/posts")))
         .and(query_param("since", since.to_string()))
         .respond_with(ok_json(post_list(posts)))
+        .mount(server)
+        .await;
+}
+
+/// Like `mount_since`, but answers only once.
+async fn mount_since_once(server: &MockServer, channel: &str, since: i64, posts: &[Post]) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v4/channels/{channel}/posts")))
+        .and(query_param("since", since.to_string()))
+        .respond_with(ok_json(post_list(posts)))
+        .up_to_n_times(1)
         .mount(server)
         .await;
 }
@@ -726,7 +937,8 @@ async fn failed_catch_up_is_retried_from_the_original_mark() {
         .and(path("/api/v4/channels/c_off/posts"))
         .and(query_param("since", "100"))
         .respond_with(ResponseTemplate::new(500))
-        .up_to_n_times(1)
+        // The startup catch-up (first hello) and the reconnect's both fail.
+        .up_to_n_times(2)
         .mount(&h.server)
         .await;
     let missed = post("p_missed", "u_bob", 300, "while you were away");
@@ -800,4 +1012,490 @@ async fn logout_while_starting_signs_out_locally() {
     assert_eq!(v.session, SessionState::LoggedOut { notice: None });
     assert_eq!(v.error, None);
     assert_eq!(h.store.load(), None);
+}
+
+fn titles(v: &ViewModel) -> Vec<&str> {
+    v.sections.iter().map(|s| s.title.as_str()).collect()
+}
+
+fn item_ids(s: &SidebarSection) -> Vec<&str> {
+    s.channels.iter().map(|c| c.id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn initial_load_builds_sections_from_categories() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let mut channels = workspace_channels();
+    channels.push(dm("d_bob", "u_bob"));
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(channels))
+        .mount(&h.server)
+        .await;
+    let mut dms = category(
+        "cat_dms",
+        CategoryType::DirectMessages,
+        "Direct Messages",
+        &["d_bob"],
+    );
+    dms.sorting = "recent".into();
+    Mock::given(method("GET"))
+        .and(path(CATEGORIES_PATH))
+        .respond_with(ok_json(categories(vec![
+            category(
+                "cat_favs",
+                CategoryType::Favorites,
+                "Favorites",
+                &["c_town"],
+            ),
+            category(
+                "cat_chans",
+                CategoryType::Channels,
+                "Channels",
+                &["c_off", "c_aaa"],
+            ),
+            dms,
+        ])))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(STATUS_PATH))
+        .and(body_json(json!(["u_bob"])))
+        .respond_with(ok_json(vec![UserStatus {
+            user_id: "u_bob".into(),
+            status: "away".into(),
+        }]))
+        .mount(&h.server)
+        .await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+
+    let v = until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected && v.open_channel.is_some()
+    })
+    .await;
+    assert_eq!(titles(&v), ["Favorites", "Channels", "Direct Messages"]);
+    assert_eq!(item_ids(&v.sections[0]), ["c_town"]);
+    assert_eq!(item_ids(&v.sections[1]), ["c_off", "c_aaa"]);
+    let bob = &v.sections[2].channels[0];
+    assert_eq!(
+        (bob.label.as_str(), bob.presence),
+        ("bob", Some(Presence::Away))
+    );
+    // The default channel is the first one of the first section.
+    assert_eq!(v.open_channel.as_deref(), Some("c_town"));
+
+    // All sidebar data loads, in order, before the WebSocket connects.
+    let requests = h.server.received_requests().await.unwrap();
+    let index = |p: &str| {
+        requests
+            .iter()
+            .position(|r| r.url.path() == p)
+            .unwrap_or_else(|| panic!("no request to {p}"))
+    };
+    let order = [
+        "/api/v4/config/client",
+        "/api/v4/users/me/preferences",
+        "/api/v4/users/me/teams/t_acme/channels",
+        "/api/v4/users/me/teams/t_acme/channels/members",
+        CATEGORIES_PATH,
+        "/api/v4/users/me/teams/unread",
+        STATUS_PATH,
+    ]
+    .map(index);
+    assert!(order.is_sorted(), "{order:?}");
+    let config = &requests[order[0]];
+    assert_eq!(config.headers["authorization"], format!("Bearer {TOKEN}"));
+}
+
+#[tokio::test]
+async fn opening_channel_calls_view_with_prev() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    for (channel, prev) in [("c_off", ""), ("c_town", "c_off")] {
+        Mock::given(method("POST"))
+            .and(path(VIEW_PATH))
+            .and(body_json(json!({
+                "channel_id": channel,
+                "prev_channel_id": prev,
+                "collapsed_threads_supported": true,
+            })))
+            .respond_with(ok_json(json!({"status": "OK"})))
+            .expect(1)
+            .mount(&h.server)
+            .await;
+    }
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::OpenChannel("c_town".into())).unwrap();
+    until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+    wait_requests(&h.server, 1, view_of("c_town")).await;
+}
+
+#[tokio::test]
+async fn posted_in_open_channel_while_unfocused_stays_unread_until_focus() {
+    let (post_gate, wait_post) = gate();
+    let live = post("p2", "u_bob", 200, "while you were out");
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        Step::Text(hello()),
+        wait_post,
+        Step::Text(posted(&live)),
+    ])])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    wait_requests(&h.server, 1, view_of("c_off")).await;
+
+    tx.send(Intent::WindowFocused(false)).unwrap();
+    // A failing send: its reply shows the focus change was handled.
+    tx.send(Intent::Send {
+        channel_id: "c_off".into(),
+        text: "sync".into(),
+    })
+    .unwrap();
+    until(&mut rx, |o| matches!(o, Output::SendFailed { .. })).await;
+    post_gate.send(()).unwrap();
+    let v = until_view(&mut rx, |v| post_ids(v) == ["p1", "p2"]).await;
+    let off = find_item(&v, "c_off").unwrap();
+    assert!(off.unread, "{off:?}");
+    assert!(v.teams.iter().find(|t| t.id == "t_acme").unwrap().unread);
+
+    tx.send(Intent::WindowFocused(true)).unwrap();
+    until_view(&mut rx, |v| {
+        find_item(v, "c_off").is_some_and(|c| !c.unread)
+    })
+    .await;
+    wait_requests(&h.server, 2, view_of("c_off")).await;
+}
+
+#[tokio::test]
+async fn direct_added_shows_new_dm_with_label_and_badge() {
+    let new_post = Post {
+        channel_id: "d_admin".into(),
+        ..post("p_dm", "u_admin", 500, "hi there")
+    };
+    let h = Harness::new(vec![WsScript::frames(
+        vec![
+            hello(),
+            frame(
+                "direct_added",
+                json!({"teammate_id": "u_admin"}),
+                json!({"channel_id": "d_admin"}),
+            ),
+            frame(
+                "posted",
+                json!({
+                    "post": serde_json::to_string(&new_post).unwrap(),
+                    "mentions": "[\"u_me\"]",
+                    "team_id": "",
+                }),
+                json!({"channel_id": "d_admin"}),
+            ),
+        ],
+        false,
+    )])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    // Fetched after the post was created, as on the live server.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/d_admin"))
+        .respond_with(ok_json(Channel {
+            id: "d_admin".into(),
+            kind: ChannelType::Direct,
+            name: "u_admin__u_me".into(),
+            last_post_at: 500,
+            last_root_post_at: 500,
+            total_msg_count: 1,
+            total_msg_count_root: 1,
+            ..Default::default()
+        }))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/d_admin/members/me"))
+        .respond_with(ok_json(ChannelMember {
+            mention_count: 1,
+            mention_count_root: 1,
+            ..member("d_admin")
+        }))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/ids"))
+        .and(body_json(json!(["u_admin"])))
+        .respond_with(ok_json(vec![user("u_admin", "admin")]))
+        .mount(&h.server)
+        .await;
+    // The initial load sees no DM; refetches list it.
+    Mock::given(method("GET"))
+        .and(path(CATEGORIES_PATH))
+        .respond_with(ok_json(workspace_categories(&[])))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(CATEGORIES_PATH))
+        .respond_with(ok_json(workspace_categories(&["d_admin"])))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+
+    let v = until_view(&mut rx, |v| {
+        section(v, "cat_dms").is_some_and(|s| s.channels.iter().any(|c| c.label == "admin"))
+    })
+    .await;
+    let dm = &section(&v, "cat_dms").unwrap().channels[0];
+    assert_eq!(dm.id, "d_admin");
+    assert!(dm.unread);
+    assert_eq!(dm.mentions, 1);
+    assert_eq!(dm.presence, Some(Presence::Offline));
+    assert_eq!(v.open_channel.as_deref(), Some("c_off"));
+    assert_eq!(v.error, None);
+}
+
+#[tokio::test]
+async fn removed_from_open_channel_moves_to_first_channel() {
+    let h = Harness::new(vec![WsScript::frames(
+        vec![
+            hello(),
+            frame(
+                "user_removed",
+                json!({"channel_id": "c_off", "remover_id": "u_admin"}),
+                json!({"user_id": "u_me"}),
+            ),
+        ],
+        false,
+    )])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_empty_page(&h.server, "c_town").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let v = until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+    assert!(find_item(&v, "c_off").is_none());
+    assert_eq!(
+        item_ids(section(&v, "cat_chans").unwrap()),
+        ["c_town", "c_aaa"]
+    );
+    assert!(v.posts.is_empty());
+    assert_eq!(v.error, None);
+    wait_requests(&h.server, 1, view_of("c_town")).await;
+}
+
+#[tokio::test]
+async fn toggle_category_puts_collapsed_and_reverts_on_error() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let put_path = format!("{CATEGORIES_PATH}/cat_chans");
+    let mut collapsed = category(
+        "cat_chans",
+        CategoryType::Channels,
+        "Channels",
+        &["c_off", "c_town", "c_aaa"],
+    );
+    collapsed.collapsed = true;
+    Mock::given(method("PUT"))
+        .and(path(put_path.as_str()))
+        .and(body_partial_json(
+            json!({"id": "cat_chans", "collapsed": true}),
+        ))
+        .respond_with(ok_json(&collapsed))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(put_path.as_str()))
+        .and(body_partial_json(json!({"collapsed": false})))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+
+    tx.send(Intent::ToggleCategory("cat_chans".into())).unwrap();
+    let v = until_view(&mut rx, |v| section(v, "cat_chans").unwrap().collapsed).await;
+    // Collapsed: only the open channel stays listed.
+    assert_eq!(item_ids(section(&v, "cat_chans").unwrap()), ["c_off"]);
+    wait_requests(&h.server, 1, |r| r.method.as_str() == "PUT").await;
+
+    tx.send(Intent::ToggleCategory("cat_chans".into())).unwrap();
+    let (out, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if v.error.is_some()),
+    )
+    .await;
+    assert!(seen.iter().any(|o| matches!(
+        o,
+        Output::View(v) if !section(v, "cat_chans").unwrap().collapsed
+    )));
+    let Output::View(v) = out else { unreachable!() };
+    assert!(section(&v, "cat_chans").unwrap().collapsed);
+}
+
+#[tokio::test]
+async fn presence_polled_every_interval() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let mut channels = workspace_channels();
+    channels.push(dm("d_bob", "u_bob"));
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(channels))
+        .mount(&h.server)
+        .await;
+    let status = |s: &str| {
+        ok_json(vec![UserStatus {
+            user_id: "u_bob".into(),
+            status: s.into(),
+        }])
+    };
+    Mock::given(method("POST"))
+        .and(path(STATUS_PATH))
+        .respond_with(status("offline"))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(STATUS_PATH))
+        .respond_with(status("online"))
+        .mount(&h.server)
+        .await;
+    let mut config = h.config();
+    config.presence_interval = Duration::from_millis(100);
+    let (tx, mut rx) = h.start_with(config);
+    tx.send(h.login()).unwrap();
+    let (_, seen) = until(&mut rx, |o| {
+        matches!(o, Output::View(v)
+            if find_item(v, "d_bob").is_some_and(|c| c.presence == Some(Presence::Online)))
+    })
+    .await;
+    assert!(seen.iter().any(|o| matches!(
+        o,
+        Output::View(v) if find_item(v, "d_bob").is_some_and(|c| c.presence == Some(Presence::Offline))
+    )));
+    wait_requests(&h.server, 3, |r| r.url.path() == STATUS_PATH).await;
+}
+
+#[tokio::test]
+async fn three_drops_before_hello_probe_me_and_expire_on_401() {
+    let h = Harness::new(vec![
+        WsScript::frames(vec![], true),
+        WsScript::frames(vec![], true),
+        WsScript::frames(vec![], true),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, logged_in).await;
+    let v = until_view(&mut rx, |v| !logged_in(v)).await;
+    assert_eq!(
+        v.session,
+        SessionState::LoggedOut {
+            notice: Some(EXPIRED.into())
+        }
+    );
+    assert_eq!(h.store.load(), None);
+    assert!(v.last_server.is_some());
+}
+
+#[tokio::test]
+async fn first_hello_catches_up_posts_since_initial_load() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let gap = post("p_gap", "u_bob", 150, "between load and connect");
+    mount_since(
+        &h.server,
+        "c_off",
+        100,
+        &[post("p1", "u_alice", 100, "hello"), gap],
+    )
+    .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let (out, seen) = until(
+        &mut rx,
+        |o| matches!(o, Output::View(v) if post_ids(v) == ["p1", "p_gap"]),
+    )
+    .await;
+    let Output::View(v) = out else { unreachable!() };
+    assert_eq!(v.connection, ConnState::Connected);
+    assert!(
+        !seen
+            .iter()
+            .any(|o| matches!(o, Output::View(v) if reconnecting(v)))
+    );
+}
+
+#[tokio::test]
+async fn select_team_loads_its_sidebar_and_refreshes_team_unreads() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let zed = |p: &str| format!("/api/v4/users/me/teams/t_zed/channels{p}");
+    Mock::given(method("GET"))
+        .and(path(zed("")))
+        .respond_with(ok_json(vec![Channel {
+            team_id: "t_zed".into(),
+            ..channel("z_gen", "General", ChannelType::Open)
+        }]))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(zed("/members")))
+        .respond_with(ok_json(vec![member("z_gen")]))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/u_me/teams/t_zed/channels/categories"))
+        .respond_with(ok_json(SidebarCategories::default()))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    mount_empty_page(&h.server, "z_gen").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    let unread_path = "/api/v4/users/me/teams/unread";
+    // The initial load and the first `Hello` each refresh once.
+    wait_requests(&h.server, 2, |r| r.url.path() == unread_path).await;
+    let before = h
+        .server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == unread_path)
+        .count();
+    tx.send(Intent::SelectTeam("t_zed".into())).unwrap();
+    let v = until_view(&mut rx, |v| v.open_channel.as_deref() == Some("z_gen")).await;
+    assert_eq!(v.current_team.as_deref(), Some("t_zed"));
+    assert_eq!(titles(&v), ["Channels", "Direct Messages"]);
+    wait_requests(&h.server, before + 1, |r| r.url.path() == unread_path).await;
 }
