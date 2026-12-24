@@ -57,6 +57,13 @@ pub(super) struct Media {
     /// Bumped on every reset, so results of an earlier session are dropped.
     generation: u64,
     sweeps: Interval,
+    /// Set when images were dropped; the next sweep tick returns the memory
+    /// to the OS. Not at once: the last emitted view (and the app's image
+    /// handles) still share the dropped buffers until the app applies the
+    /// next view, so trimming then would release nothing.
+    trim_pending: bool,
+    /// `heap::trim`; replaceable in tests.
+    trim: fn(),
 }
 
 impl Media {
@@ -77,17 +84,19 @@ impl Media {
             rx,
             generation: 0,
             sweeps,
+            trim_pending: false,
+            trim: heap::trim,
         }
     }
 
     /// Forgets every image; results still in flight will be ignored, and
     /// their downloads no longer hold up the next session's. The freed
-    /// memory goes back to the OS.
+    /// memory goes back to the OS at the next sweep tick.
     pub(super) fn reset(&mut self) {
         self.cache.clear();
         self.generation += 1;
         self.fetches = Arc::new(Semaphore::new(MAX_FETCHES));
-        heap::trim();
+        self.trim_pending = true;
     }
 
     /// The next finished fetch, or the next sweep when it is due.
@@ -101,9 +110,7 @@ impl Media {
     pub(super) fn handle(&mut self, event: MediaEvent) {
         match event {
             MediaEvent::Done(done) => self.done(done),
-            MediaEvent::Sweep => {
-                self.sweep(now());
-            }
+            MediaEvent::Sweep => self.on_tick(now()),
         }
     }
 
@@ -114,16 +121,20 @@ impl Media {
         }
     }
 
-    /// Evicts stale images; if any went, returns the freed memory to the OS.
-    /// Returns how many went (the engine emits the view after every event,
-    /// so their removal shows at once).
-    fn sweep(&mut self, now: std::time::Instant) -> usize {
+    /// A sweep tick: returns memory dropped since the last tick to the OS
+    /// (the app has long since let go of it), then evicts stale images and,
+    /// if any went, leaves their memory for the next tick. The engine loop
+    /// sends a view afterwards only if it changed, so a tick that evicts
+    /// nothing sends none.
+    fn on_tick(&mut self, now: std::time::Instant) {
+        if std::mem::take(&mut self.trim_pending) {
+            (self.trim)();
+        }
         let evicted = self.cache.sweep(now);
         if evicted > 0 {
             tracing::debug!(evicted, "stale media swept");
-            heap::trim();
+            self.trim_pending = true;
         }
-        evicted
     }
 }
 
@@ -231,6 +242,46 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    static TRIMS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_trim() {
+        TRIMS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn trim_deferred_to_next_tick() {
+        let mut media = Media::new();
+        media.trim = count_trim;
+        let t = Instant::now();
+        let key = MediaKey::FilePreview("a".into());
+        let image = Image {
+            width: 1,
+            height: 1,
+            rgba: vec![0u8; 4].into(),
+        };
+        media.cache.wanted(std::slice::from_ref(&key), t);
+        media.cache.finish(key.clone(), Ok(image), t);
+        // Nothing evicted, nothing pending: no trim.
+        media.on_tick(t + Duration::from_secs(30));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 0);
+        // The sweep evicts, but the old view may still hold the buffer.
+        let stale = t + Duration::from_secs(16 * 60);
+        media.on_tick(stale);
+        assert!(!media.cache.snapshot().contains_key(&key));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 0);
+        assert!(media.trim_pending);
+        // The next tick trims, once.
+        media.on_tick(stale + Duration::from_secs(30));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
+        media.on_tick(stale + Duration::from_secs(60));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
+        // A reset trims at the next tick too, not at once.
+        media.reset();
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
+        media.on_tick(stale + Duration::from_secs(90));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 2);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn decodes_run_one_at_a_time() {

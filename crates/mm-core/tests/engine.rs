@@ -2085,6 +2085,8 @@ async fn hello_clears_failed_media() {
 /// Moves the paused clock on by 30 s and lets the engine catch up.
 async fn advance_30s() {
     tokio::time::advance(Duration::from_secs(30)).await;
+    // Deterministic on the current-thread runtime: each yield runs the
+    // engine task until it waits again.
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
