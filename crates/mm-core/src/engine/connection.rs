@@ -102,6 +102,7 @@ impl Engine {
                 return;
             }
         }
+        self.note_thread_reply(&event);
         let mut effects = apply_event(&mut self.store, event);
         if synced {
             // The resync just fetched the team unreads.
@@ -132,7 +133,8 @@ impl Engine {
                 self.store.crt_server = config.collapsed_threads;
             }
         }
-        caught_up
+        let inbox = self.sync_inbox(client, fresh).await;
+        caught_up.and(inbox)
     }
 
     /// The catch-up retry timer fired: try again if the socket is still up.
@@ -198,6 +200,7 @@ impl Engine {
         self.unreads_throttle.note((), Instant::now());
         self.fetch_team_unreads(client).await?;
         if since > 0 {
+            let collapsed = self.store.crt_enabled();
             let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
             channels.extend(self.store.channel_posts.keys().cloned());
             channels.retain(|id| self.store.channels.contains_key(id));
@@ -205,7 +208,7 @@ impl Engine {
             channels.sort();
             for channel_id in channels {
                 let list = client
-                    .channel_posts_since(&channel_id, since, false)
+                    .channel_posts_since(&channel_id, since, collapsed)
                     .await?;
                 self.store.merge_post_list(&channel_id, list);
             }

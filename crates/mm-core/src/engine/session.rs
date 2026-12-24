@@ -32,6 +32,9 @@ impl Engine {
         self.presence_at = None;
         self.view_throttle.clear();
         self.unreads_throttle.clear();
+        self.thread_read_throttle.clear();
+        self.totals_throttle.clear();
+        self.thread_read_due = false;
         self.media.reset();
     }
 
@@ -45,7 +48,13 @@ impl Engine {
         });
     }
 
+    /// Records the signed-in user (the client must be set) and this app's
+    /// reply-mode choice for that account on this server.
     fn set_me(&mut self, me: User) {
+        if let Some(client) = &self.client {
+            let settings = self.config.settings.load();
+            self.store.local_reply_mode = settings.reply_mode(client.server_url().as_str(), &me.id);
+        }
         self.store.users.insert(me.id.clone(), me.clone());
         self.session = SessionState::LoggedIn {
             username: me.username.clone(),

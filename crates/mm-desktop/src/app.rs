@@ -281,14 +281,14 @@ impl App {
                 }
             }
             Message::Engine(Output::View(view)) => self.apply_view(view),
-            Message::Engine(Output::SendOk) => {
+            Message::Engine(Output::SendOk { .. }) => {
                 self.send_error = None;
                 // Keep anything typed while the send was in flight.
                 if self.in_flight.take().as_deref() == Some(self.draft.as_str()) {
                     self.draft.clear();
                 }
             }
-            Message::Engine(Output::SendFailed { text, error }) => {
+            Message::Engine(Output::SendFailed { text, error, .. }) => {
                 self.in_flight = None;
                 self.send_error = Some(error);
                 if self.draft.is_empty() {
@@ -565,6 +565,7 @@ impl App {
         self.send(Intent::Send {
             channel_id,
             text: self.draft.clone(),
+            root_id: None,
         });
     }
 
@@ -633,7 +634,9 @@ mod tests {
         let _ = app.update(Message::DraftSubmit);
 
         match rx.try_recv() {
-            Ok(Intent::Send { channel_id, text }) => {
+            Ok(Intent::Send {
+                channel_id, text, ..
+            }) => {
                 assert_eq!(channel_id, "c1");
                 assert_eq!(text, "hello");
             }
@@ -642,7 +645,7 @@ mod tests {
         assert_eq!(app.in_flight.as_deref(), Some("hello"));
         assert_eq!(app.draft, "hello");
 
-        let _ = app.update(Message::Engine(Output::SendOk));
+        let _ = app.update(Message::Engine(Output::SendOk { root_id: None }));
         assert_eq!(app.in_flight, None);
         assert_eq!(app.draft, "");
     }
@@ -657,6 +660,7 @@ mod tests {
         let _ = app.update(Message::Engine(Output::SendFailed {
             text: "hello".into(),
             error: "boom".into(),
+            root_id: None,
         }));
         assert_eq!(app.in_flight, None);
         assert_eq!(app.draft, "hello");
@@ -667,6 +671,7 @@ mod tests {
         let _ = app.update(Message::Engine(Output::SendFailed {
             text: "hello".into(),
             error: "boom".into(),
+            root_id: None,
         }));
         assert_eq!(app.draft, "newer");
     }
@@ -862,6 +867,7 @@ mod tests {
         let _ = app.update(Message::Engine(Output::SendFailed {
             text: "hello".into(),
             error: "boom".into(),
+            root_id: None,
         }));
         // A view for the same channel keeps it.
         let _ = app.update(Message::Engine(Output::View(Arc::new(logged_in_view()))));
@@ -881,7 +887,7 @@ mod tests {
         let _ = app.update(Message::DraftChanged("hello".into()));
         let _ = app.update(Message::DraftSubmit);
         let _ = app.update(Message::DraftChanged("hello again".into()));
-        let _ = app.update(Message::Engine(Output::SendOk));
+        let _ = app.update(Message::Engine(Output::SendOk { root_id: None }));
         assert_eq!(app.draft, "hello again");
         assert_eq!(app.in_flight, None);
     }

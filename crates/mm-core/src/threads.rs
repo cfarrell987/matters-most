@@ -2,6 +2,7 @@
 
 use mm_api::{Post, PostList, User, UserThread, UserThreadList, WsEvent};
 
+use crate::events::Effect;
 use crate::store::Store;
 
 /// Threads per inbox page. The inbox counts a shorter page as its last, so
@@ -73,7 +74,8 @@ impl Store {
     /// A live reply arrived (`delta` +1) or was deleted (−1).
     pub fn apply_reply(&mut self, reply: &Post, delta: i64) {
         let root_id = &reply.root_id;
-        if root_id.is_empty() {
+        // A deletion has nothing to take off a thread never summarised.
+        if root_id.is_empty() || (delta < 0 && !self.threads.contains_key(root_id)) {
             return;
         }
         let list = self.thread_posts.get_mut(root_id);
@@ -176,6 +178,14 @@ impl Store {
         }
     }
 
+    /// The totals of a `totalsOnly` response, for the inbox of `team_id`.
+    pub fn apply_inbox_totals(&mut self, team_id: &str, unread_threads: i64, unread_mentions: i64) {
+        if let Some(inbox) = self.inbox.as_mut().filter(|i| i.team_id == team_id) {
+            inbox.total_unread_threads = unread_threads;
+            inbox.total_unread_mentions = unread_mentions;
+        }
+    }
+
     /// A thread (or, with `None`, every thread) was read up to `timestamp`;
     /// the counts are what remains unread.
     pub fn apply_thread_read(
@@ -227,33 +237,65 @@ impl Store {
     }
 
     /// Applies a thread event of the current team (or of none); others are
-    /// ignored. Any other event is ignored too.
-    pub(crate) fn apply_thread_event(&mut self, event: WsEvent) {
+    /// ignored. Any other event is ignored too. Returns the REST work it
+    /// calls for while an inbox is kept: a followed thread whose root isn't
+    /// stored, or totals left stale by a thread not listed.
+    pub(crate) fn apply_thread_event(&mut self, event: WsEvent) -> Vec<Effect> {
         let here =
             |team_id: &str| team_id.is_empty() || self.current_team.as_deref() == Some(team_id);
+        let fetch_if_unknown = |store: &Store, id: &str| {
+            let unknown = store.inbox.is_some() && !store.posts.contains_key(id);
+            if unknown {
+                vec![Effect::FetchThread(id.to_string())]
+            } else {
+                Vec::new()
+            }
+        };
         match event {
             WsEvent::ThreadUpdated { team_id, thread } if here(&team_id) => {
                 self.apply_user_thread(&thread);
+                if !self.threads.contains_key(&thread.id) {
+                    return Vec::new();
+                }
+                fetch_if_unknown(self, &thread.id)
             }
             WsEvent::ThreadFollowChanged {
                 team_id,
                 thread_id,
                 following,
                 reply_count,
-            } if here(&team_id) => self.apply_follow(&thread_id, following, reply_count),
+            } if here(&team_id) => {
+                self.apply_follow(&thread_id, following, reply_count);
+                if !following {
+                    return Vec::new();
+                }
+                fetch_if_unknown(self, &thread_id)
+            }
             WsEvent::ThreadReadChanged {
                 team_id,
                 thread_id,
                 timestamp,
                 unread_replies,
                 unread_mentions,
-            } if here(&team_id) => self.apply_thread_read(
-                thread_id.as_deref(),
-                unread_replies,
-                unread_mentions,
-                timestamp,
-            ),
-            _ => {}
+            } if here(&team_id) => {
+                let unlisted = thread_id.as_ref().is_some_and(|id| {
+                    self.inbox
+                        .as_ref()
+                        .is_some_and(|i| !i.order.iter().any(|o| o == id))
+                });
+                self.apply_thread_read(
+                    thread_id.as_deref(),
+                    unread_replies,
+                    unread_mentions,
+                    timestamp,
+                );
+                if unlisted {
+                    vec![Effect::RefreshThreadTotals]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
         }
     }
 

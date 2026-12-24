@@ -491,3 +491,29 @@ fn edited_root_event_refreshes_thread_fields() {
     apply_event(&mut s, WsEvent::PostEdited(bare));
     assert_eq!(s.threads["r1"].reply_count, 6);
 }
+
+#[test]
+fn deleted_reply_of_unknown_root_creates_no_summary() {
+    let mut s = Store::default();
+    s.apply_reply(&reply("a", "r_gone", "bob", 20), -1);
+    assert!(!s.threads.contains_key("r_gone"));
+}
+
+#[test]
+fn totals_only_response_sets_totals_of_the_same_team() {
+    let mut s = Store::default();
+    // No inbox: nothing to update.
+    s.apply_inbox_totals("t1", 3, 1);
+    assert!(s.inbox.is_none());
+    s.apply_inbox_page("t1", UserThreadList::default(), true);
+    s.apply_inbox_totals("t1", 3, 1);
+    let inbox = s.inbox.as_ref().unwrap();
+    assert_eq!(
+        (inbox.total_unread_threads, inbox.total_unread_mentions),
+        (3, 1)
+    );
+    assert!(inbox.order.is_empty() && inbox.available);
+    // Another team's totals are ignored.
+    s.apply_inbox_totals("t2", 9, 9);
+    assert_eq!(s.inbox.as_ref().unwrap().total_unread_threads, 3);
+}
