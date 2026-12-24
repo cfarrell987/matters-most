@@ -43,7 +43,7 @@ pub fn view<'a>(form: &'a LoginForm, session: &'a SessionState) -> Element<'a, M
         fields = fields.push(text(notice).style(text::danger));
     }
     if mfa_needed {
-        fields = fields.push(text("Enter your multi-factor authentication code."));
+        fields = fields.push(text("Enter the code from your authenticator app"));
     }
 
     fields = fields

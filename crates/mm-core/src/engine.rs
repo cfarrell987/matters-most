@@ -321,6 +321,14 @@ impl Engine {
         }
     }
 
+    /// Ends a user-triggered REST action: success clears a previous error.
+    fn rest_done(&mut self, result: Result<(), ApiError>) {
+        match result {
+            Ok(()) => self.error = None,
+            Err(error) => self.rest_failed(error),
+        }
+    }
+
     fn set_me(&mut self, me: User) {
         self.store.users.insert(me.id.clone(), me.clone());
         self.session = SessionState::LoggedIn {
@@ -542,9 +550,7 @@ impl Engine {
             self.fetch_missing_users(&client).await
         }
         .await;
-        if let Err(error) = result {
-            self.rest_failed(error);
-        }
+        self.rest_done(result);
     }
 
     async fn open_channel(&mut self, channel_id: String) {
@@ -556,9 +562,7 @@ impl Engine {
             self.fetch_missing_users(&client).await
         }
         .await;
-        if let Err(error) = result {
-            self.rest_failed(error);
-        }
+        self.rest_done(result);
     }
 
     async fn load_older(&mut self) {
@@ -575,9 +579,7 @@ impl Engine {
             self.fetch_missing_users(&client).await
         }
         .await;
-        if let Err(error) = result {
-            self.rest_failed(error);
-        }
+        self.rest_done(result);
     }
 
     async fn send(&mut self, channel_id: String, text: String) {
@@ -609,10 +611,19 @@ impl Engine {
     }
 
     async fn logout(&mut self) {
-        if let Some(client) = self.client.clone()
-            && let Err(error) = client.logout().await
-        {
-            tracing::debug!(%error, "logout request failed; signing out locally");
+        if let Some(client) = self.client.clone() {
+            let revoke = async move {
+                if let Err(error) = client.logout().await {
+                    tracing::debug!(%error, "logout request failed; signing out locally");
+                }
+            };
+            if matches!(self.session, SessionState::LoggedIn { .. }) {
+                revoke.await;
+            } else {
+                // Still starting: the server is unreachable or failing, so
+                // revoke in the background and sign out locally now.
+                tokio::spawn(revoke);
+            }
         }
         self.config.token_store.clear();
         self.reset();

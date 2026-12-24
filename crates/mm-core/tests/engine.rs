@@ -742,3 +742,59 @@ async fn failed_catch_up_is_retried_from_the_original_mark() {
     .await;
     assert_eq!(v.connection, ConnState::Connected);
 }
+
+#[tokio::test]
+async fn error_from_failed_open_channel_clears_after_next_success() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_aaa/posts"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_town/posts"))
+        .and(query_param("page", "0"))
+        .respond_with(ok_json(post_list(&[Post {
+            channel_id: "c_town".into(),
+            ..post("p_t", "u_alice", 150, "town")
+        }])))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::OpenChannel("c_aaa".into())).unwrap();
+    until_view(&mut rx, |v| v.error.is_some()).await;
+    tx.send(Intent::OpenChannel("c_town".into())).unwrap();
+    let v = until_view(&mut rx, |v| v.error.is_none()).await;
+    assert_eq!(v.open_channel.as_deref(), Some("c_town"));
+}
+
+#[tokio::test]
+async fn logout_while_starting_signs_out_locally() {
+    let h = Harness::quiet().await;
+    h.save_session();
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&h.server)
+        .await;
+    // A server that is up but hangs must not hold the sign-out.
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/logout"))
+        .respond_with(ok_json(json!({"status": "OK"})).set_delay(Duration::from_secs(20)))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx) = h.start();
+    until_view(&mut rx, |v| {
+        v.session == SessionState::Starting && v.error.is_some()
+    })
+    .await;
+    tx.send(Intent::Logout).unwrap();
+    let v = until_view(&mut rx, |v| v.session != SessionState::Starting).await;
+    assert_eq!(v.session, SessionState::LoggedOut { notice: None });
+    assert_eq!(v.error, None);
+    assert_eq!(h.store.load(), None);
+}

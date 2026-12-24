@@ -15,7 +15,8 @@ pub struct App {
     view: Arc<ViewModel>,
     login: LoginForm,
     draft: String,
-    sending: bool,
+    /// Text of the send the engine is working on.
+    in_flight: Option<String>,
     /// Set after `LoadOlder` is sent; cleared by the next `View`.
     load_older_pending: bool,
     /// Error from the last failed send, shown in the footer.
@@ -83,7 +84,7 @@ impl App {
             view: Arc::new(starting_view()),
             login: LoginForm::default(),
             draft: String::new(),
-            sending: false,
+            in_flight: None,
             load_older_pending: false,
             send_error: None,
         }
@@ -92,17 +93,16 @@ impl App {
     pub fn update(&mut self, m: Message) -> Task<Message> {
         match m {
             Message::EngineReady(intents) => self.intents = Some(intents),
-            Message::Engine(Output::View(view)) => {
-                self.view = view;
-                self.load_older_pending = false;
-            }
+            Message::Engine(Output::View(view)) => self.apply_view(view),
             Message::Engine(Output::SendOk) => {
-                self.sending = false;
                 self.send_error = None;
-                self.draft.clear();
+                // Keep anything typed while the send was in flight.
+                if self.in_flight.take().as_deref() == Some(self.draft.as_str()) {
+                    self.draft.clear();
+                }
             }
             Message::Engine(Output::SendFailed { text, error }) => {
-                self.sending = false;
+                self.in_flight = None;
                 self.send_error = Some(error);
                 if self.draft.is_empty() {
                     self.draft = text;
@@ -127,6 +127,31 @@ impl App {
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    fn apply_view(&mut self, view: Arc<ViewModel>) {
+        let old = std::mem::replace(&mut self.view, view);
+        self.load_older_pending = false;
+        let new = &self.view;
+        if old.session != new.session
+            && !matches!(
+                new.session,
+                SessionState::LoggingIn | SessionState::MfaNeeded
+            )
+        {
+            // The sign-in attempt is over; an MFA retry no longer needs it.
+            self.login.password.clear();
+        }
+        let was_in = matches!(old.session, SessionState::LoggedIn { .. });
+        let is_in = matches!(new.session, SessionState::LoggedIn { .. });
+        if was_in && !is_in {
+            self.draft.clear();
+            self.in_flight = None;
+            self.send_error = None;
+        }
+        if old.open_channel != new.open_channel {
+            self.send_error = None;
+        }
     }
 
     fn send(&self, intent: Intent) {
@@ -154,7 +179,8 @@ impl App {
         let intent = Intent::Login {
             server: self.login.server.trim().to_string(),
             login_id: self.login.login_id.trim().to_string(),
-            password: std::mem::take(&mut self.login.password),
+            // Kept until the attempt ends: an MFA prompt resubmits it.
+            password: self.login.password.clone(),
             mfa,
         };
         self.login.mfa.clear();
@@ -162,14 +188,14 @@ impl App {
     }
 
     fn submit_draft(&mut self) {
-        if self.sending || self.intents.is_none() || self.draft.trim().is_empty() {
+        if self.in_flight.is_some() || self.intents.is_none() || self.draft.trim().is_empty() {
             return;
         }
         let Some(channel_id) = self.view.open_channel.clone() else {
             return;
         };
-        self.sending = true;
         self.send_error = None;
+        self.in_flight = Some(self.draft.clone());
         self.send(Intent::Send {
             channel_id,
             text: self.draft.clone(),
@@ -185,7 +211,7 @@ impl App {
             SessionState::LoggedIn { .. } => main_view::view(
                 &self.view,
                 &self.draft,
-                self.sending,
+                self.in_flight.is_some(),
                 self.send_error.as_deref(),
             ),
         }
@@ -206,6 +232,15 @@ mod tests {
             open_channel: Some("c1".into()),
             ..starting_view()
         }
+    }
+
+    /// Delivers a view that differs from the current one only in `session`.
+    fn set_session(app: &mut App, session: SessionState) {
+        let view = ViewModel {
+            session,
+            ..(*app.view).clone()
+        };
+        let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
     }
 
     fn app_with(view: ViewModel) -> (App, UnboundedReceiver<Intent>) {
@@ -229,11 +264,11 @@ mod tests {
             }
             other => panic!("expected Send, got {other:?}"),
         }
-        assert!(app.sending);
+        assert_eq!(app.in_flight.as_deref(), Some("hello"));
         assert_eq!(app.draft, "hello");
 
         let _ = app.update(Message::Engine(Output::SendOk));
-        assert!(!app.sending);
+        assert_eq!(app.in_flight, None);
         assert_eq!(app.draft, "");
     }
 
@@ -248,7 +283,7 @@ mod tests {
             text: "hello".into(),
             error: "boom".into(),
         }));
-        assert!(!app.sending);
+        assert_eq!(app.in_flight, None);
         assert_eq!(app.draft, "hello");
         assert_eq!(app.send_error.as_deref(), Some("boom"));
 
@@ -267,7 +302,7 @@ mod tests {
         let _ = app.update(Message::DraftChanged("   \n ".into()));
         let _ = app.update(Message::DraftSubmit);
         assert!(rx.try_recv().is_err());
-        assert!(!app.sending);
+        assert_eq!(app.in_flight, None);
     }
 
     #[test]
@@ -296,9 +331,111 @@ mod tests {
             }
             other => panic!("expected Login, got {:?}", other.map(|_| "other intent")),
         }
-        assert_eq!(app.login.password, "");
         assert_eq!(app.login.server, "https://mm.example.com");
         assert_eq!(app.login.login_id, "alice");
+
+        // Kept while the attempt runs (an MFA prompt may need it again).
+        set_session(&mut app, SessionState::LoggingIn);
+        assert_eq!(app.login.password, "hunter2");
+        // Cleared once the session leaves LoggingIn / MfaNeeded.
+        set_session(
+            &mut app,
+            SessionState::LoggedOut {
+                notice: Some("Wrong username or password".into()),
+            },
+        );
+        assert_eq!(app.login.password, "");
+    }
+
+    #[test]
+    fn mfa_submit_reuses_password() {
+        let view = ViewModel {
+            session: SessionState::LoggedOut { notice: None },
+            ..starting_view()
+        };
+        let (mut app, mut rx) = app_with(view);
+        let _ = app.update(Message::LoginServer("https://mm.example.com".into()));
+        let _ = app.update(Message::LoginUser("alice".into()));
+        let _ = app.update(Message::LoginPassword("hunter2".into()));
+        let _ = app.update(Message::LoginSubmit);
+        assert!(matches!(rx.try_recv(), Ok(Intent::Login { mfa: None, .. })));
+
+        set_session(&mut app, SessionState::LoggingIn);
+        set_session(&mut app, SessionState::MfaNeeded);
+        let _ = app.update(Message::LoginMfa("123456".into()));
+        let _ = app.update(Message::LoginSubmit);
+        match rx.try_recv() {
+            Ok(Intent::Login { password, mfa, .. }) => {
+                assert_eq!(password, "hunter2");
+                assert_eq!(mfa.as_deref(), Some("123456"));
+            }
+            _ => panic!("expected Login"),
+        }
+        assert_eq!(app.login.mfa, "");
+
+        set_session(&mut app, SessionState::LoggingIn);
+        assert_eq!(app.login.password, "hunter2");
+        set_session(
+            &mut app,
+            SessionState::LoggedIn {
+                username: "alice".into(),
+            },
+        );
+        assert_eq!(app.login.password, "");
+    }
+
+    #[test]
+    fn sign_out_from_connecting_screen_sends_logout() {
+        let (mut app, mut rx) = app_with(starting_view());
+        let _ = app.update(Message::LogoutClicked);
+        assert!(matches!(rx.try_recv(), Ok(Intent::Logout)));
+    }
+
+    #[test]
+    fn leaving_logged_in_resets_compose_state() {
+        let (mut app, _rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("hello".into()));
+        let _ = app.update(Message::DraftSubmit);
+        let _ = app.update(Message::ScrolledToTop);
+        app.send_error = Some("boom".into());
+
+        set_session(&mut app, SessionState::LoggedOut { notice: None });
+        assert_eq!(app.draft, "");
+        assert_eq!(app.in_flight, None);
+        assert_eq!(app.send_error, None);
+        assert!(!app.load_older_pending);
+    }
+
+    #[test]
+    fn channel_switch_clears_send_error() {
+        let (mut app, _rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("hello".into()));
+        let _ = app.update(Message::DraftSubmit);
+        let _ = app.update(Message::Engine(Output::SendFailed {
+            text: "hello".into(),
+            error: "boom".into(),
+        }));
+        // A view for the same channel keeps it.
+        let _ = app.update(Message::Engine(Output::View(Arc::new(logged_in_view()))));
+        assert_eq!(app.send_error.as_deref(), Some("boom"));
+
+        let other = ViewModel {
+            open_channel: Some("c2".into()),
+            ..logged_in_view()
+        };
+        let _ = app.update(Message::Engine(Output::View(Arc::new(other))));
+        assert_eq!(app.send_error, None);
+    }
+
+    #[test]
+    fn send_ok_keeps_draft_edited_while_sending() {
+        let (mut app, _rx) = app_with(logged_in_view());
+        let _ = app.update(Message::DraftChanged("hello".into()));
+        let _ = app.update(Message::DraftSubmit);
+        let _ = app.update(Message::DraftChanged("hello again".into()));
+        let _ = app.update(Message::Engine(Output::SendOk));
+        assert_eq!(app.draft, "hello again");
+        assert_eq!(app.in_flight, None);
     }
 
     #[test]

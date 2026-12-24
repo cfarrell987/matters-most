@@ -56,6 +56,8 @@ pub fn connection_label(conn: &ConnState) -> String {
     }
 }
 
+/// Shown while a saved session is being restored. "Sign out" is the way out
+/// when the server stays unreachable.
 pub fn connecting<'a>(error: Option<&'a str>) -> Element<'a, Message> {
     let mut col = column![text("Connecting…").size(20)]
         .spacing(8)
@@ -63,6 +65,11 @@ pub fn connecting<'a>(error: Option<&'a str>) -> Element<'a, Message> {
     if let Some(error) = error {
         col = col.push(text(error).style(text::danger));
     }
+    col = col.push(
+        button(text("Sign out"))
+            .style(button::secondary)
+            .on_press(Message::LogoutClicked),
+    );
     container(col).center(Fill).into()
 }
 
