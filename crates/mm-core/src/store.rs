@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mm_api::{Channel, ChannelType, Post, PostList, Team, User};
+use mm_api::{
+    Channel, ChannelMember, ChannelType, Post, PostList, SidebarCategories, Team, TeamUnread, User,
+};
 
-#[derive(Default)]
 pub struct Store {
     pub me: Option<User>,
     pub teams: Vec<Team>,
@@ -16,6 +17,42 @@ pub struct Store {
     pub channel_posts: HashMap<String, Vec<String>>,
     pub open_channel: Option<String>,
     pub newest_seen_at: i64,
+    pub categories: HashMap<String, SidebarCategories>,
+    pub members: HashMap<String, ChannelMember>,
+    pub statuses: HashMap<String, String>,
+    pub preferences: HashMap<(String, String), String>,
+    /// The server's `CollapsedThreads` client-config value.
+    pub crt_server: String,
+    pub team_unreads: HashMap<String, TeamUnread>,
+    /// Whether the app window has focus.
+    pub focused: bool,
+    /// Ids of posts already counted by `apply_posted`.
+    pub(crate) counted_posts: HashSet<String>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store {
+            me: None,
+            teams: Vec::new(),
+            current_team: None,
+            channels: HashMap::new(),
+            team_channels: HashMap::new(),
+            users: HashMap::new(),
+            posts: HashMap::new(),
+            channel_posts: HashMap::new(),
+            open_channel: None,
+            newest_seen_at: 0,
+            categories: HashMap::new(),
+            members: HashMap::new(),
+            statuses: HashMap::new(),
+            preferences: HashMap::new(),
+            crt_server: String::new(),
+            team_unreads: HashMap::new(),
+            focused: true,
+            counted_posts: HashSet::new(),
+        }
+    }
 }
 
 fn is_named(kind: ChannelType) -> bool {
@@ -39,11 +76,49 @@ impl Store {
                 .cmp(&a.last_post_at)
                 .then_with(|| a.id.cmp(&b.id)),
         });
-        let ids = channels.iter().map(|c| c.id.clone()).collect();
+        let ids: Vec<String> = channels.iter().map(|c| c.id.clone()).collect();
         for channel in channels {
             self.channels.insert(channel.id.clone(), channel);
         }
-        self.team_channels.insert(team_id.to_string(), ids);
+        let old = self.team_channels.insert(team_id.to_string(), ids.clone());
+        for id in old.unwrap_or_default() {
+            if ids.contains(&id) {
+                continue;
+            }
+            // Direct/Group channels are shared across teams.
+            let shared = self.channels.get(&id).is_some_and(|c| !is_named(c.kind))
+                && self.team_channels.values().any(|list| list.contains(&id));
+            if !shared {
+                self.drop_channel_data(&id);
+            }
+        }
+    }
+
+    fn drop_channel_data(&mut self, channel_id: &str) {
+        self.channels.remove(channel_id);
+        self.members.remove(channel_id);
+        if let Some(post_ids) = self.channel_posts.remove(channel_id) {
+            for id in post_ids {
+                self.posts.remove(&id);
+                self.counted_posts.remove(&id);
+            }
+        }
+    }
+
+    /// Removes a channel everywhere: lists, members, posts and categories.
+    pub fn remove_channel(&mut self, channel_id: &str) {
+        self.drop_channel_data(channel_id);
+        for list in self.team_channels.values_mut() {
+            list.retain(|id| id != channel_id);
+        }
+        for categories in self.categories.values_mut() {
+            for category in &mut categories.categories {
+                category.channel_ids.retain(|id| id != channel_id);
+            }
+        }
+        if self.open_channel.as_deref() == Some(channel_id) {
+            self.open_channel = None;
+        }
     }
 
     pub fn merge_post_list(&mut self, channel_id: &str, list: PostList) {
@@ -52,9 +127,12 @@ impl Store {
         }
     }
 
-    pub fn upsert_post(&mut self, post: Post) {
+    /// Stores a post. Returns true when the post was new to the store.
+    pub fn upsert_post(&mut self, post: Post) -> bool {
         let channel_id = post.channel_id.clone();
+        let is_new = !self.posts.contains_key(&post.id);
         self.upsert_into(&channel_id, post);
+        is_new
     }
 
     fn upsert_into(&mut self, channel_id: &str, post: Post) {
@@ -129,6 +207,78 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_api::SidebarCategory;
+
+    #[test]
+    fn default_store_is_focused() {
+        assert!(Store::default().focused);
+    }
+
+    fn named(id: &str) -> Channel {
+        Channel {
+            id: id.into(),
+            kind: ChannelType::Open,
+            display_name: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn set_channels_drops_channels_missing_from_team() {
+        let mut s = Store::default();
+        s.set_channels("t1", vec![named("a"), named("b")]);
+        s.members.insert("b".into(), ChannelMember::default());
+        let mut p = post("p1", 10, 10);
+        p.channel_id = "b".into();
+        s.upsert_post(p);
+        s.set_channels("t1", vec![named("a")]);
+        assert!(!s.channels.contains_key("b"));
+        assert!(!s.members.contains_key("b"));
+        assert!(!s.posts.contains_key("p1"));
+        assert!(!s.channel_posts.contains_key("b"));
+        assert!(s.channels.contains_key("a"));
+    }
+
+    #[test]
+    fn set_channels_keeps_dm_listed_by_another_team() {
+        let mut s = store_with_me();
+        s.set_channels("t1", vec![dm("d", "me__x", 1)]);
+        s.set_channels("t2", vec![dm("d", "me__x", 1)]);
+        s.members.insert("d".into(), ChannelMember::default());
+        s.set_channels("t1", vec![]);
+        assert!(s.channels.contains_key("d"));
+        assert!(s.members.contains_key("d"));
+        s.set_channels("t2", vec![]);
+        assert!(!s.channels.contains_key("d"));
+        assert!(!s.members.contains_key("d"));
+    }
+
+    #[test]
+    fn remove_channel_clears_everything_and_open() {
+        let mut s = Store::default();
+        s.set_channels("t1", vec![named("a"), named("c1")]);
+        s.members.insert("c1".into(), ChannelMember::default());
+        s.upsert_post(post("p1", 10, 10));
+        s.open_channel = Some("c1".into());
+        s.categories.insert(
+            "t1".into(),
+            SidebarCategories {
+                categories: vec![SidebarCategory {
+                    channel_ids: vec!["a".into(), "c1".into()],
+                    ..Default::default()
+                }],
+                order: vec![],
+            },
+        );
+        s.remove_channel("c1");
+        assert!(!s.channels.contains_key("c1"));
+        assert_eq!(s.team_channels["t1"], ["a"]);
+        assert!(!s.members.contains_key("c1"));
+        assert!(!s.posts.contains_key("p1"));
+        assert!(!s.channel_posts.contains_key("c1"));
+        assert_eq!(s.categories["t1"].categories[0].channel_ids, ["a"]);
+        assert_eq!(s.open_channel, None);
+    }
 
     fn post(id: &str, create_at: i64, update_at: i64) -> Post {
         Post {
