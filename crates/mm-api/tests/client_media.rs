@@ -171,3 +171,83 @@ async fn external_fetch_follows_at_most_five_redirects() {
     let six = redirect_chain(6).await;
     assert!(fetcher.fetch(&format!("{}/r0", six.uri())).await.is_err());
 }
+
+/// Serves one 200 response on a local port: `chunks` body chunks of 1 KB,
+/// with `gap` before each. Content-Length announces the whole body.
+async fn trickle_server(chunks: usize, gap: std::time::Duration) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: image/png\r\n\r\n",
+            chunks * 1024
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        for _ in 0..chunks {
+            tokio::time::sleep(gap).await;
+            if socket.write_all(&[1u8; 1024]).await.is_err() {
+                return;
+            }
+        }
+        let _ = socket.shutdown().await;
+    });
+    format!("http://{addr}/img.png")
+}
+
+fn short_timeouts(read_ms: u64, total_ms: u64) -> mm_api::MediaTimeouts {
+    use std::time::Duration;
+    mm_api::MediaTimeouts {
+        connect: Duration::from_secs(5),
+        read: Duration::from_millis(read_ms),
+        total: Duration::from_millis(total_ms),
+    }
+}
+
+#[tokio::test]
+async fn external_fetch_survives_slow_steady_body() {
+    // 12 chunks 100 ms apart: 1.2 s in all, three times the read timeout,
+    // but never idle for longer than it.
+    let url = trickle_server(12, std::time::Duration::from_millis(100)).await;
+    let fetcher = ExternalFetcher::with_timeouts(short_timeouts(400, 10_000)).unwrap();
+    let bytes = fetcher.fetch(&url).await.unwrap();
+    assert_eq!(bytes.len(), 12 * 1024);
+}
+
+#[tokio::test]
+async fn external_fetch_fails_on_stalled_body() {
+    // The second chunk comes after 1.5 s, past the 400 ms read timeout.
+    let url = trickle_server(2, std::time::Duration::from_millis(1500)).await;
+    let fetcher = ExternalFetcher::with_timeouts(short_timeouts(400, 10_000)).unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        fetcher.fetch(&url).await,
+        Err(ApiError::Network(_))
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_millis(1400));
+}
+
+#[tokio::test]
+async fn external_fetch_bounded_by_total_timeout() {
+    // Steady, but longer in all than the 600 ms total cap.
+    let url = trickle_server(20, std::time::Duration::from_millis(100)).await;
+    let fetcher = ExternalFetcher::with_timeouts(short_timeouts(400, 600)).unwrap();
+    assert!(matches!(
+        fetcher.fetch(&url).await,
+        Err(ApiError::Network(_))
+    ));
+}
+
+#[test]
+fn media_timeouts_default_to_idle_read_and_generous_total() {
+    let t = mm_api::MediaTimeouts::default();
+    assert_eq!(t.read, std::time::Duration::from_secs(30));
+    assert_eq!(t.total, mm_api::MEDIA_TOTAL_TIMEOUT);
+    assert_eq!(
+        mm_api::MEDIA_TOTAL_TIMEOUT,
+        std::time::Duration::from_secs(300)
+    );
+}
