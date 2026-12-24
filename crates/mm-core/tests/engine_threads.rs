@@ -715,3 +715,162 @@ async fn logout_clears_thread_state() {
     assert!(v.thread_pane.is_none() && v.threads_view.is_none());
     assert!(!v.threads_entry.as_ref().unwrap().selected);
 }
+
+#[tokio::test]
+async fn open_thread_catches_up_replies_missed_while_disconnected() {
+    let (open, wait) = gate();
+    let h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), wait, Step::Close]),
+        WsScript::frames(vec![hello()], false),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_crt(&h.server, "always_on").await;
+    let root = post("r1", "u_alice", 100, "root");
+    let x1 = reply("x1", "r1", "u_bob", 150);
+    // The first fetch (opening the pane) has one reply; later ones also
+    // have the reply posted while the socket was down.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/posts/r1/thread"))
+        .respond_with(ok_json(post_list(&[root.clone(), x1.clone()])))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&h.server)
+        .await;
+    mount_thread(&h.server, &root, &[x1, reply("x2", "r1", "u_alice", 300)]).await;
+    let (tx, mut rx) = sign_in(&h).await;
+    tx.send(Intent::OpenThread("r1".into())).unwrap();
+    until_view(&mut rx, |v| pane_loaded(v, "r1", 1)).await;
+
+    open.send(()).unwrap();
+    let v = until_view(&mut rx, |v| pane_loaded(v, "r1", 2)).await;
+    assert_eq!(v.thread_pane.as_ref().unwrap().replies[1].id, "x2");
+}
+
+/// Page 0 of Off-Topic: `p1` with its reply `x1` in Inline mode, `p1`
+/// summarised in Collapsed mode.
+async fn mount_both_modes(server: &MockServer) {
+    let p1 = post("p1", "u_alice", 100, "root");
+    let summarised = Post {
+        reply_count: 1,
+        last_reply_at: 150,
+        ..p1.clone()
+    };
+    for (collapsed, posts) in [
+        (false, vec![p1, reply("x1", "p1", "u_bob", 150)]),
+        (true, vec![summarised]),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(POSTS_PATH))
+            .and(query_param("page", "0"))
+            .and(move |r: &Request| collapsed_flag(r) == collapsed)
+            .respond_with(ok_json(post_list(&posts)))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+}
+
+/// Every view in `mode` shows either nothing yet or `want`.
+fn assert_no_mixture(seen: &[Output], mode: ReplyMode, want: &[&str]) {
+    for o in seen {
+        if let Output::View(v) = o
+            && v.reply_mode == mode
+            && !v.posts.is_empty()
+        {
+            assert_eq!(post_ids(v), want);
+        }
+    }
+}
+
+fn last_page_flag(requests: &[Request]) -> Option<bool> {
+    requests
+        .iter()
+        .filter(|r| r.url.path() == POSTS_PATH)
+        .filter(|r| r.url.query_pairs().any(|(k, _)| k == "page"))
+        .map(collapsed_flag)
+        .next_back()
+}
+
+#[tokio::test]
+async fn preference_changed_elsewhere_switches_mode_without_mixture() {
+    let prefs = serde_json::to_string(&[mm_api::Preference {
+        user_id: "u_me".into(),
+        category: "display_settings".into(),
+        name: "collapsed_reply_threads".into(),
+        value: "off".into(),
+    }])
+    .unwrap();
+    let changed = frame(
+        "preferences_changed",
+        json!({ "preferences": prefs }),
+        json!({}),
+    );
+    let (open, script) = gated(vec![changed]);
+    let h = Harness::new(vec![script]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_crt(&h.server, "default_on").await;
+    mount_both_modes(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let v = until_view(&mut rx, |v| {
+        loaded(v) && v.reply_mode == ReplyMode::Collapsed
+    })
+    .await;
+    assert_eq!(post_ids(&v), ["p1"]);
+
+    open.send(()).unwrap();
+    let (_, seen) = until(&mut rx, |o| {
+        matches!(o, Output::View(v) if v.reply_mode == ReplyMode::Inline && !v.posts.is_empty())
+    })
+    .await;
+    let mut seen = seen;
+    if let Some(v) = settle(&tx, &mut rx).await {
+        seen.push(Output::View(v));
+    }
+    assert_no_mixture(&seen, ReplyMode::Inline, &["p1", "x1"]);
+    let requests = h.server.received_requests().await.unwrap();
+    assert_eq!(last_page_flag(&requests), Some(false));
+    // No preference was written back: the change came from the server.
+    assert_eq!(count(&h.server, is_prefs_put).await, 0);
+}
+
+#[tokio::test]
+async fn late_collapsed_threads_setting_on_hello_reloads_in_its_mode() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    // The client config fails at startup and arrives on the first Hello.
+    Mock::given(method("GET"))
+        .and(path("/api/v4/config/client"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/config/client"))
+        .respond_with(ok_json(json!({ "CollapsedThreads": "always_on" })))
+        .with_priority(2)
+        .mount(&h.server)
+        .await;
+    mount_both_modes(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    let (_, mut seen) = until(&mut rx, |o| {
+        matches!(o, Output::View(v)
+            if v.reply_mode == ReplyMode::Collapsed && !v.posts.is_empty())
+    })
+    .await;
+    if let Some(v) = settle(&tx, &mut rx).await {
+        seen.push(Output::View(v));
+    }
+    // Before the Hello it was Inline, with the reply among the rows.
+    assert!(seen.iter().any(|o| matches!(o, Output::View(v)
+        if v.reply_mode == ReplyMode::Inline && post_ids(v) == ["p1", "x1"])));
+    assert_no_mixture(&seen, ReplyMode::Collapsed, &["p1"]);
+    let requests = h.server.received_requests().await.unwrap();
+    assert_eq!(last_page_flag(&requests), Some(true));
+}

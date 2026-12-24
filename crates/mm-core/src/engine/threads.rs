@@ -374,13 +374,7 @@ impl Engine {
         self.store.local_reply_mode = Some(mode);
         let changed = self.store.reply_mode() != before;
         if changed {
-            // In one step, so no view mixes the two modes.
-            self.store.clear_loaded_posts();
-            self.paging.clear();
-            if !self.store.crt_enabled() {
-                self.store.inbox = None;
-                self.store.threads_view = false;
-            }
+            self.clear_for_mode();
         }
         self.emit();
         if account {
@@ -405,15 +399,51 @@ impl Engine {
         }
     }
 
+    /// The effective reply mode changed: drops what the old mode shaped.
+    /// Call before the next emit, so no view mixes the two modes.
+    fn clear_for_mode(&mut self) {
+        self.store.clear_loaded_posts();
+        self.paging.clear();
+        if !self.store.crt_enabled() {
+            self.store.inbox = None;
+            self.store.threads_view = false;
+        }
+    }
+
+    /// The effective mode changed other than through the toggle (the account
+    /// preference changed elsewhere, or the server's setting arrived late):
+    /// clears and reloads as a switch does.
+    pub(super) async fn mode_changed(&mut self, client: &Client) -> Result<(), ApiError> {
+        self.clear_for_mode();
+        self.emit();
+        self.reload_for_mode(client).await
+    }
+
+    /// Refetches the whole open thread. A refusal (the thread is gone) is
+    /// only logged, so a catch-up never retries forever over it.
+    pub(super) async fn refetch_open_thread(&mut self, client: &Client) -> Result<(), ApiError> {
+        let Some(root_id) = self.store.open_thread.clone() else {
+            return Ok(());
+        };
+        match client.post_thread(&root_id).await {
+            Ok(list) => {
+                self.store.merge_thread(&root_id, list);
+                self.emit();
+                Ok(())
+            }
+            Err(error @ ApiError::Http { .. }) => {
+                tracing::warn!(%error, "open thread refetch refused");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn reload_for_mode(&mut self, client: &Client) -> Result<(), ApiError> {
         if let Some(channel_id) = self.store.open_channel.clone() {
             self.fetch_page(client, &channel_id).await?;
         }
-        if let Some(root_id) = self.store.open_thread.clone() {
-            let list = client.post_thread(&root_id).await?;
-            self.store.merge_thread(&root_id, list);
-            self.emit();
-        }
+        self.refetch_open_thread(client).await?;
         self.load_inbox(client).await?;
         self.fetch_missing_users(client).await
     }

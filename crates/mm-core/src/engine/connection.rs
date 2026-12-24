@@ -103,10 +103,20 @@ impl Engine {
             }
         }
         self.note_thread_reply(&event);
+        let mode = self.store.reply_mode();
         let mut effects = apply_event(&mut self.store, event);
         if synced {
             // The resync just fetched the team unreads.
             effects.retain(|e| *e != Effect::RefreshTeamUnreads);
+        }
+        // A preference changed elsewhere can flip the mode.
+        if self.store.reply_mode() != mode
+            && let Err(error) = self.mode_changed(&client).await
+        {
+            self.rest_failed(error);
+            if self.client.is_none() {
+                return;
+            }
         }
         self.emit();
         if let Err(error) = self.run_effects(&client, effects).await {
@@ -127,11 +137,17 @@ impl Engine {
         // The first `Hello` after the initial load needs only the counts.
         let fresh = std::mem::take(&mut self.fresh_load);
         let caught_up = self.run_catch_up(client, fresh).await;
+        let mode = self.store.reply_mode();
         if self.store.crt_server.is_empty() {
             // Failed at startup; retried on every `Hello` until it works.
             if let Some(config) = self.optional(client.client_config().await)? {
                 self.store.crt_server = config.collapsed_threads;
             }
+        }
+        if self.store.reply_mode() != mode {
+            // Everything so far was loaded in the mode guessed without it.
+            let reloaded = self.mode_changed(client).await;
+            return caught_up.and(reloaded);
         }
         let inbox = self.sync_inbox(client, fresh).await;
         caught_up.and(inbox)
@@ -212,6 +228,8 @@ impl Engine {
                     .await?;
                 self.store.merge_post_list(&channel_id, list);
             }
+            // Replies in the open thread never come with a channel's posts.
+            self.refetch_open_thread(client).await?;
         }
         self.emit();
         self.fetch_missing_users(client).await?;
