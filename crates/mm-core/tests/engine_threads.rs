@@ -5,7 +5,7 @@ mod support;
 
 use std::sync::Arc;
 
-use mm_api::{Post, UserThread, UserThreadList};
+use mm_api::{ChannelMember, Post, UserThread, UserThreadList};
 use mm_core::{Intent, ModeScope, Output, ReplyMode, SettingsStore, ViewModel};
 use serde_json::json;
 use support::harness::*;
@@ -1012,4 +1012,73 @@ async fn deferred_read_of_closed_pane_waits_for_focus_then_is_sent() {
     wait_requests(&h.server, 2, read_of("r1")).await;
     past_read_interval(&tx, &mut rx).await;
     assert_eq!(count(&h.server, read_of("r1")).await, 2);
+}
+
+/// Collapsed, with a counted reply the server reports in the open channel
+/// (full count behind, root count read), then the switch to Inline.
+async fn counted_reply_then_inline(focused: bool) -> (Harness, Option<Arc<ViewModel>>) {
+    let (send_hello, wait_hello) = gate();
+    let h = Harness::new(vec![WsScript::Accept(vec![
+        wait_hello,
+        Step::Text(hello()),
+    ])])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    mount_crt(&h.server, "always_on").await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| logged_in(v) && !v.posts.is_empty()).await;
+    wait_requests(&h.server, 1, view_of("c_off")).await;
+    if !focused {
+        tx.send(Intent::WindowFocused(false)).unwrap();
+    }
+    let mut chans = workspace_channels();
+    for c in chans.iter_mut().filter(|c| c.id == "c_off") {
+        c.total_msg_count = 2;
+        c.total_msg_count_root = 1;
+    }
+    let behind = ChannelMember {
+        msg_count: 1,
+        msg_count_root: 1,
+        ..member("c_off")
+    };
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels"))
+        .respond_with(ok_json(chans))
+        .with_priority(5)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/t_acme/channels/members"))
+        .respond_with(ok_json(vec![member("c_town"), member("c_aaa"), behind]))
+        .with_priority(5)
+        .mount(&h.server)
+        .await;
+    send_hello.send(()).unwrap();
+    settle(&tx, &mut rx).await;
+    // Collapsed ignores the reply: nothing is marked viewed for it.
+    assert_eq!(count(&h.server, view_of("c_off")).await, 1);
+
+    tx.send(Intent::SetReplyMode(ReplyMode::Inline)).unwrap();
+    until_view(&mut rx, |v| v.reply_mode == ReplyMode::Inline).await;
+    let v = settle(&tx, &mut rx).await;
+    (h, v)
+}
+
+#[tokio::test]
+async fn mode_switch_marks_focused_open_channel_viewed() {
+    let (h, v) = counted_reply_then_inline(true).await;
+    wait_requests(&h.server, 2, view_of("c_off")).await;
+    let v = v.unwrap();
+    let off = find_item(&v, "c_off").unwrap();
+    assert!(!off.unread && off.mentions == 0, "{off:?}");
+}
+
+#[tokio::test]
+async fn mode_switch_unfocused_does_not_mark_viewed() {
+    let (h, v) = counted_reply_then_inline(false).await;
+    assert_eq!(count(&h.server, view_of("c_off")).await, 1);
+    let off = find_item(v.as_ref().unwrap(), "c_off").unwrap();
+    assert!(off.unread, "{off:?}");
 }

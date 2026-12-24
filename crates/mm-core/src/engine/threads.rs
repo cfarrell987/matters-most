@@ -477,7 +477,7 @@ impl Engine {
                 self.emit();
             }
         }
-        if changed && let Err(error) = self.reload_for_mode(&client).await {
+        if changed && let Err(error) = self.reload_and_view(&client).await {
             self.rest_failed(error);
         }
     }
@@ -499,7 +499,29 @@ impl Engine {
     pub(super) async fn mode_changed(&mut self, client: &Client) -> Result<(), ApiError> {
         self.clear_for_mode();
         self.emit();
-        self.reload_for_mode(client).await
+        self.reload_and_view(client).await
+    }
+
+    async fn reload_and_view(&mut self, client: &Client) -> Result<(), ApiError> {
+        self.reload_for_mode(client).await?;
+        self.view_open_channel(client).await
+    }
+
+    /// After a mode change the other mode's counts apply: a reply counted
+    /// only in full while Collapsed would show the open channel unread.
+    /// Marks it viewed as `show_channel` does; unfocused, the regained focus
+    /// does it.
+    async fn view_open_channel(&mut self, client: &Client) -> Result<(), ApiError> {
+        let Some(channel_id) = self.store.open_channel.clone() else {
+            return Ok(());
+        };
+        if !self.store.focused {
+            return Ok(());
+        }
+        self.store.apply_viewed(&channel_id, now_ms());
+        self.emit();
+        self.view_throttle.note(channel_id.clone(), Instant::now());
+        client.view_channel(&channel_id, None).await
     }
 
     /// Refetches the whole open thread. A refusal (the thread is gone) is
