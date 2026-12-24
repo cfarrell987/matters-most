@@ -1,0 +1,178 @@
+use reqwest::{Response, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use url::Url;
+
+use crate::error::{ApiError, MFA_REQUIRED_ERROR_ID};
+use crate::models::{ApiErrorBody, User};
+
+/// Trims, defaults to https, keeps any subpath, and ensures a trailing slash.
+pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::InvalidUrl("empty".into()));
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let mut url = Url::parse(&with_scheme).map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ApiError::InvalidUrl(format!("unsupported url: {trimmed}")));
+    }
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+#[derive(Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    server: Url,
+    api_base: Url,
+    token: Option<String>,
+}
+
+impl Client {
+    pub fn new(server: &str) -> Result<Client, ApiError> {
+        let server = normalize_server_url(server)?;
+        let api_base = server
+            .join("api/v4/")
+            .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("matters-most/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        Ok(Client {
+            http,
+            server,
+            api_base,
+            token: None,
+        })
+    }
+
+    pub fn server_url(&self) -> &Url {
+        &self.server
+    }
+
+    pub fn with_token(mut self, token: String) -> Client {
+        self.token = Some(token);
+        self
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub async fn login(
+        &mut self,
+        login_id: &str,
+        password: &str,
+        mfa_token: Option<&str>,
+    ) -> Result<User, ApiError> {
+        #[derive(Serialize)]
+        struct LoginRequest<'a> {
+            login_id: &'a str,
+            password: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            token: Option<&'a str>,
+        }
+        let response = self
+            .send(
+                self.http
+                    .post(self.endpoint("users/login")?)
+                    .json(&LoginRequest {
+                        login_id,
+                        password,
+                        token: mfa_token,
+                    }),
+            )
+            .await?;
+        let token = response
+            .headers()
+            .get("Token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let user = Self::decode(response).await?;
+        self.token = token;
+        Ok(user)
+    }
+
+    #[allow(dead_code)] // used by endpoint methods added in Task 3
+    pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        let request = self.http.get(self.endpoint(path)?);
+        Self::decode(self.send(request).await?).await
+    }
+
+    #[allow(dead_code)] // used by endpoint methods added in Task 3
+    pub(crate) async fn post<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ApiError> {
+        let request = self.http.post(self.endpoint(path)?).json(body);
+        Self::decode(self.send(request).await?).await
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
+        self.api_base
+            .join(path.trim_start_matches('/'))
+            .map_err(|e| ApiError::InvalidUrl(e.to_string()))
+    }
+
+    /// Attaches the bearer token, sends, and maps non-2xx responses to errors.
+    async fn send(&self, mut request: reqwest::RequestBuilder) -> Result<Response, ApiError> {
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(Self::error_from(response).await)
+    }
+
+    async fn error_from(response: Response) -> ApiError {
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        let parsed = serde_json::from_str::<ApiErrorBody>(&text)
+            .ok()
+            .filter(|b| !b.id.is_empty() || !b.message.is_empty());
+        if status == StatusCode::UNAUTHORIZED {
+            return match parsed {
+                Some(b) if b.id == MFA_REQUIRED_ERROR_ID => ApiError::MfaRequired,
+                _ => ApiError::Unauthorized,
+            };
+        }
+        match parsed {
+            Some(b) => ApiError::Http {
+                status: status.as_u16(),
+                id: b.id,
+                message: b.message,
+            },
+            None => ApiError::Http {
+                status: status.as_u16(),
+                id: String::new(),
+                message: if text.trim().is_empty() {
+                    status.canonical_reason().unwrap_or("").to_string()
+                } else {
+                    text
+                },
+            },
+        }
+    }
+
+    async fn decode<T: DeserializeOwned>(response: Response) -> Result<T, ApiError> {
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ApiError::Network(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| ApiError::Decode(e.to_string()))
+    }
+}
