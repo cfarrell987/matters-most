@@ -6,3 +6,6 @@ publish.workspace = true
 
 [dependencies]
 mm-api.workspace = true
+keyring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
