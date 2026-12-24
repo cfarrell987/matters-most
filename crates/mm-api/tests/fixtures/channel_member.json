@@ -1,0 +1,24 @@
+{
+  "channel_id": "1cxo4omcnbg4mdp3osoq54ybcc",
+  "user_id": "7k9c8zo8zi8stpg1ou3yxhonda",
+  "roles": "channel_user",
+  "last_viewed_at": 0,
+  "msg_count": 0,
+  "mention_count": 1,
+  "mention_count_root": 1,
+  "urgent_mention_count": 0,
+  "msg_count_root": 0,
+  "notify_props": {
+    "channel_auto_follow_threads": "off",
+    "desktop": "default",
+    "email": "default",
+    "ignore_channel_mentions": "default",
+    "mark_unread": "all",
+    "push": "default"
+  },
+  "last_update_at": 1798110893582,
+  "scheme_guest": false,
+  "scheme_user": true,
+  "scheme_admin": false,
+  "explicit_roles": ""
+}
