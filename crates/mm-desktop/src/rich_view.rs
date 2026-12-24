@@ -247,14 +247,8 @@ pub fn post_body<'a>(
     if !rich.blocks.is_empty() {
         col = col.push(blocks(&rich.blocks, ctx));
     }
-    // Images that no `Block::Image` shows, such as a bare image URL's embed.
-    let mut shown = Vec::new();
-    image_urls(&rich.blocks, &mut shown);
-    for img in &rich.images {
-        let MediaKey::External(url) = &img.key else {
-            continue;
-        };
-        if !shown.contains(&url.as_str()) {
+    for img in loose_images(rich) {
+        if let MediaKey::External(url) = &img.key {
             col = col.push(image_box(img, url, ctx));
         }
     }
@@ -265,6 +259,23 @@ pub fn post_body<'a>(
         col = col.push(attachment_view(attachment, ctx));
     }
     col.into()
+}
+
+/// Images that no `Block::Image` shows, in the body or an attachment, such
+/// as a bare image URL's embed.
+pub fn loose_images(rich: &RichPost) -> impl Iterator<Item = &ImageRef> {
+    let mut shown = Vec::new();
+    image_urls(&rich.blocks, &mut shown);
+    for a in &rich.attachments {
+        image_urls(&a.pretext, &mut shown);
+        image_urls(&a.text, &mut shown);
+        for f in &a.fields {
+            image_urls(&f.value, &mut shown);
+        }
+    }
+    rich.images.iter().filter(
+        move |img| !matches!(&img.key, MediaKey::External(u) if shown.contains(&u.as_str())),
+    )
 }
 
 fn image_urls<'a>(blocks: &'a [Block], out: &mut Vec<&'a str>) {
@@ -481,12 +492,12 @@ fn inline_span<'a>(inline: &'a Inline, ctx: Ctx<'a>, weight: Option<Weight>) -> 
                 s = s
                     .color(p.primary.base.color)
                     .underline(true)
-                    .link(Link::Url(url.clone()));
+                    .link(Link::Url(url.to_string()));
             }
         }
         InlineKind::Mention { name, special } => {
             s = s.color(p.primary.base.color);
-            if *special || *name == ctx.vm.me_username {
+            if highlights_mention(name, *special, &ctx.vm.me_username) {
                 s = s.background(p.warning.weak.color).padding([0, 2]);
             }
         }
@@ -497,6 +508,11 @@ fn inline_span<'a>(inline: &'a Inline, ctx: Ctx<'a>, weight: Option<Weight>) -> 
         }
     }
     s
+}
+
+/// `@here`-style mentions and the user's own, whatever the case.
+pub fn highlights_mention(name: &str, special: bool, me: &str) -> bool {
+    special || (!me.is_empty() && name.eq_ignore_ascii_case(me))
 }
 
 fn placeholder<'a>(w: f32, h: f32, label: &'a str, ctx: Ctx<'a>) -> Element<'a, Message> {
@@ -560,15 +576,17 @@ fn file_view<'a>(file: &'a FileItem, ctx: Ctx<'a>) -> Element<'a, Message> {
     }
 }
 
-fn attachment_color(color: Option<&str>, ctx: Ctx<'_>) -> Color {
-    let rgb = color
+/// The bar colour from the ingest-normalised `#rrggbb`.
+pub fn bar_rgb(color: Option<&str>) -> Option<Color> {
+    let v = color
         .and_then(|c| c.strip_prefix('#'))
         .filter(|c| c.len() == 6)
-        .and_then(|c| u32::from_str_radix(c, 16).ok());
-    match rgb {
-        Some(v) => Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8),
-        None => ctx.palette.background.strong.color,
-    }
+        .and_then(|c| u32::from_str_radix(c, 16).ok())?;
+    Some(Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+fn attachment_color(color: Option<&str>, ctx: Ctx<'_>) -> Color {
+    bar_rgb(color).unwrap_or(ctx.palette.background.strong.color)
 }
 
 fn attachment_view<'a>(a: &'a Attachment, ctx: Ctx<'a>) -> Element<'a, Message> {

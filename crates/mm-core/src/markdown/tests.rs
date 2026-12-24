@@ -43,6 +43,14 @@ fn all_text(blocks: &[Block]) -> String {
             }
             Block::Code { text, .. } => s.push_str(text),
             Block::Quote(b) => s.push_str(&all_text(b)),
+            Block::List { items, .. } => items
+                .iter()
+                .for_each(|it| s.push_str(&all_text(&it.blocks))),
+            Block::Table { header, rows, .. } => header
+                .iter()
+                .chain(rows.iter().flatten())
+                .flatten()
+                .for_each(|x| s.push_str(&x.text)),
             _ => {}
         }
     }
@@ -360,4 +368,169 @@ fn large_message_parses_fast() {
     let b = parse(&text);
     assert!(t.elapsed() < std::time::Duration::from_millis(50));
     assert!(!b.is_empty());
+}
+
+fn all_inlines(blocks: &[Block]) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for b in blocks {
+        match b {
+            Block::Paragraph(i) | Block::Heading { inlines: i, .. } => {
+                out.extend(i.iter().cloned())
+            }
+            Block::Quote(b) => out.extend(all_inlines(b)),
+            Block::List { items, .. } => items
+                .iter()
+                .for_each(|it| out.extend(all_inlines(&it.blocks))),
+            Block::Table { header, rows, .. } => header
+                .iter()
+                .chain(rows.iter().flatten())
+                .for_each(|c| out.extend(c.iter().cloned())),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn mentions(text: &str) -> Vec<String> {
+    all_inlines(&parse(text))
+        .into_iter()
+        .filter_map(|i| match i.kind {
+            InlineKind::Mention { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn all_text_walks_lists_and_tables() {
+    assert_eq!(all_text(&parse("- a\n- b")), "ab");
+    assert_eq!(all_text(&parse("| h |\n|-|\n| c |")), "hc");
+}
+
+#[test]
+fn mention_boundary_uses_source_text() {
+    assert_eq!(mentions("foo**@bob**"), ["bob"]);
+    assert_eq!(mentions("**@bob**"), ["bob"]);
+    assert_eq!(mentions("(@bob)"), ["bob"]);
+    assert_eq!(mentions("@bob"), ["bob"]);
+    assert!(mentions("foo@bob").is_empty());
+    assert!(mentions("é@bob").is_empty());
+    assert!(mentions("a_@bob a.@bob a-@bob a1@bob").is_empty());
+    // The text before is emphasis markup, not a word: `_` in the source.
+    assert!(mentions("x\\_@bob").is_empty());
+    // After a line break the boundary is the newline.
+    assert_eq!(mentions("a\n@bob"), ["bob"]);
+
+    let ch = json!({"town": {"display_name": "Town"}});
+    let channels = |t: &str| -> usize {
+        all_inlines(&parse_with(t, &ch))
+            .iter()
+            .filter(|i| matches!(i.kind, InlineKind::ChannelLink(_)))
+            .count()
+    };
+    assert_eq!(channels("foo**~town**"), 1);
+    assert_eq!(channels("(~town)"), 1);
+    assert_eq!(channels("foo~town"), 0);
+    assert_eq!(channels("é~town"), 0);
+}
+
+#[test]
+fn mentions_case_insensitive() {
+    let b = parse("hi @Alice and @HERE");
+    let m: Vec<_> = para(&b)
+        .iter()
+        .filter(|i| matches!(i.kind, InlineKind::Mention { .. }))
+        .collect();
+    assert_eq!(m[0].text, "@Alice");
+    assert_eq!(
+        m[0].kind,
+        InlineKind::Mention {
+            name: "alice".into(),
+            special: false
+        }
+    );
+    assert_eq!(
+        m[1].kind,
+        InlineKind::Mention {
+            name: "here".into(),
+            special: true
+        }
+    );
+}
+
+#[test]
+fn unicode_punctuation_is_boundary() {
+    assert_eq!(mentions("…@bob"), ["bob"]);
+    assert_eq!(mentions("«@bob»"), ["bob"]);
+    assert_eq!(mentions("—@bob"), ["bob"]);
+    assert_eq!(mentions("「@bob」"), ["bob"]);
+}
+
+#[test]
+fn non_http_link_spans_are_opaque() {
+    let b = parse("ftp://x/:smile:/@bob");
+    let i = para(&b);
+    assert!(
+        !i.iter()
+            .any(|x| matches!(x.kind, InlineKind::Emoji(_) | InlineKind::Mention { .. }))
+    );
+    // Not an allowed scheme: plain text, whole.
+    assert!(i.iter().all(|x| x.kind == InlineKind::Plain));
+    assert_eq!(all_text(&b), "ftp://x/:smile:/@bob");
+
+    let b = parse("write mailto:a@bob.io :smile:");
+    let i = para(&b);
+    assert!(
+        !i.iter()
+            .any(|x| matches!(x.kind, InlineKind::Mention { .. }))
+    );
+    assert!(
+        i.iter()
+            .any(|x| x.kind == InlineKind::Link("mailto:a@bob.io".into()))
+    );
+    // Outside the span, scanning carries on.
+    assert!(i.iter().any(|x| matches!(x.kind, InlineKind::Emoji(_))));
+}
+
+#[test]
+fn html_inside_link_keeps_link() {
+    let b = parse("[a <b>x</b> c](https://x.io)");
+    let i = para(&b);
+    assert!(
+        i.iter()
+            .all(|x| x.kind == InlineKind::Link("https://x.io".into())),
+        "{i:?}"
+    );
+    assert_eq!(all_text(&b), "a <b>x</b> c");
+    assert_eq!(i.len(), 1);
+}
+
+#[test]
+fn multibyte_text_scans_cleanly() {
+    let text = "漢字@bob 漢字 @bob😀:smile:e\u{301}@carol 🎉@dave :smile:中文 ~ @é";
+    let b = parse(text);
+    assert_eq!(all_text(&b).replace("😄", ":smile:"), text);
+    let i = all_inlines(&b);
+    let names: Vec<_> = i
+        .iter()
+        .filter_map(|x| match &x.kind {
+            InlineKind::Mention { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    // `字` is a letter and `e` + combining acute is one; `🎉` is neither.
+    assert_eq!(names, ["bob", "dave"]);
+    let emoji = i
+        .iter()
+        .filter(|x| matches!(x.kind, InlineKind::Emoji(_)))
+        .count();
+    assert_eq!(emoji, 2);
+    let m = i.iter().find(|x| x.text == "@bob").unwrap();
+    assert_eq!(
+        m.kind,
+        InlineKind::Mention {
+            name: "bob".into(),
+            special: false
+        }
+    );
 }

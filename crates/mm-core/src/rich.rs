@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::highlight::highlight_blocks;
 use crate::markdown::{
-    Block, EmojiRef, Inline, InlineKind, ParseContext, jumbo_emoji, parse_markdown,
+    Block, EmojiRef, Inline, InlineKind, ParseContext, allowed_link, jumbo_emoji, parse_markdown,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,20 +115,7 @@ pub fn rich_post(post: &Post) -> RichPost {
         }
     };
 
-    let mut images: Vec<ImageRef> = Vec::new();
-    let mut urls = Vec::new();
-    collect_image_urls(&blocks, &mut urls);
-    if let Some(embed) = post.metadata.embeds.iter().find(|e| e.kind == "image") {
-        urls.push(embed.url.clone());
-    }
-    for url in urls {
-        let image = external(&url);
-        if !images.iter().any(|i| i.key == image.key) {
-            images.push(image);
-        }
-    }
-
-    let attachments = post
+    let attachments: Vec<Attachment> = post
         .props
         .get("attachments")
         .and_then(Value::as_array)
@@ -139,6 +126,27 @@ pub fn rich_post(post: &Post) -> RichPost {
                 .collect()
         })
         .unwrap_or_default();
+
+    let mut urls = Vec::new();
+    collect_image_urls(&blocks, &mut urls);
+    if let Some(embed) = post.metadata.embeds.iter().find(|e| e.kind == "image") {
+        urls.push(embed.url.clone());
+    }
+    // Markdown images inside attachments render like the post's own.
+    for a in &attachments {
+        collect_image_urls(&a.pretext, &mut urls);
+        collect_image_urls(&a.text, &mut urls);
+        for f in &a.fields {
+            collect_image_urls(&f.value, &mut urls);
+        }
+    }
+    let mut images: Vec<ImageRef> = Vec::new();
+    for url in urls {
+        let image = external(&url);
+        if !images.iter().any(|i| i.key == image.key) {
+            images.push(image);
+        }
+    }
 
     let mut rich = RichPost {
         blocks,
@@ -219,7 +227,10 @@ fn attachment(
         pretext: parse(s("pretext")),
         author_name: s("author_name").to_string(),
         title: s("title").to_string(),
-        title_link: opt("title_link").map(str::to_string),
+        // The view checks again; this keeps a bad link out of the store.
+        title_link: opt("title_link")
+            .filter(|l| allowed_link(l))
+            .map(str::to_string),
         text: parse(s("text")),
         fields,
         image: opt("image_url").map(external),
@@ -235,9 +246,19 @@ fn normalise_color(raw: &str) -> Option<String> {
         "warning" => Some("#daa038".into()),
         "danger" => Some("#a30200".into()),
         _ => {
-            let hex = raw.strip_prefix('#')?;
-            (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                .then(|| format!("#{}", hex.to_ascii_lowercase()))
+            let hex = raw.strip_prefix('#')?.to_ascii_lowercase();
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            match hex.len() {
+                6 => Some(format!("#{hex}")),
+                // `#f00` is `#ff0000`.
+                3 => Some(hex.chars().fold(String::from("#"), |mut out, c| {
+                    out.extend([c, c]);
+                    out
+                })),
+                _ => None,
+            }
         }
     }
 }

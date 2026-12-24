@@ -205,3 +205,58 @@ fn media_keys_lists_all() {
         ]
     );
 }
+
+#[test]
+fn attachment_markdown_images_have_media() {
+    let rich = with_attachments(json!([{
+        "pretext": "![p](https://e.com/p.png)",
+        "text": "see ![t](https://e.com/t.png)",
+        "fields": [{"title": "f", "value": "![f](https://e.com/f.png)"}]
+    }]));
+    let a = &rich.attachments[0];
+    assert!(matches!(&a.pretext[0], Block::Image { url, .. } if url == "https://e.com/p.png"));
+    let urls = [
+        "https://e.com/p.png",
+        "https://e.com/t.png",
+        "https://e.com/f.png",
+    ];
+    for url in urls {
+        let key = MediaKey::External(url.into());
+        assert!(
+            rich.images.iter().any(|i| i.key == key),
+            "{url} has no ImageRef"
+        );
+        assert!(rich.media.contains(&key), "{url} has no media key");
+    }
+}
+
+#[test]
+fn three_digit_hex_expands() {
+    let rich = with_attachments(json!([
+        {"color": "#f00"}, {"color": "#AbC"}, {"color": "#ff"}, {"color": "#ggg"}
+    ]));
+    let colors: Vec<_> = rich.attachments.iter().map(|a| a.color.clone()).collect();
+    assert_eq!(
+        colors,
+        [Some("#ff0000".into()), Some("#aabbcc".into()), None, None]
+    );
+}
+
+#[test]
+fn title_link_filtered_at_ingest() {
+    let rich = with_attachments(json!([
+        {"title": "a", "title_link": "javascript:alert(1)"},
+        {"title": "b", "title_link": "https://e.com/x"},
+        {"title": "c", "title_link": "ftp://e.com/x"},
+        {"title": "d", "title_link": "MAILTO:a@e.com"}
+    ]));
+    let links: Vec<_> = rich
+        .attachments
+        .iter()
+        .map(|a| a.title_link.as_deref())
+        .collect();
+    assert_eq!(
+        links,
+        [None, Some("https://e.com/x"), None, Some("MAILTO:a@e.com")]
+    );
+}

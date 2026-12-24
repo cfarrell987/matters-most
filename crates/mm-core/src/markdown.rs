@@ -1,5 +1,8 @@
 //! Mattermost-flavoured Markdown parser. Pure: text in, immutable blocks out.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use mm_api::CustomEmoji;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -25,7 +28,8 @@ pub enum EmojiRef {
 pub enum InlineKind {
     Plain,
     Code,
-    Link(String),
+    /// Shared by every inline of one link.
+    Link(Arc<str>),
     Mention {
         name: String,
         special: bool,
@@ -108,9 +112,9 @@ pub struct ParseContext<'a> {
 
 pub fn parse_markdown(text: &str, ctx: &ParseContext) -> Vec<Block> {
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let mut b = Builder::new(ctx);
-    for ev in Parser::new_ext(text, opts) {
-        b.event(ev);
+    let mut b = Builder::new(text, ctx);
+    for (ev, range) in Parser::new_ext(text, opts).into_offset_iter() {
+        b.event(ev, range);
     }
     b.flush_para();
     b.root
@@ -157,9 +161,11 @@ struct TableState {
 }
 
 /// `None`: not in a link. `Some(None)`: a link with a disallowed scheme.
-type LinkState = Option<Option<String>>;
+type LinkState = Option<Option<Arc<str>>>;
 
 struct Builder<'a> {
+    /// The original message, for judging what precedes a mention.
+    src: &'a str,
     ctx: &'a ParseContext<'a>,
     root: Vec<Block>,
     frames: Vec<Frame>,
@@ -168,6 +174,9 @@ struct Builder<'a> {
     inl: Vec<Inline>,
     /// Consecutive text events, joined so `:a_b:` is not split by `_`.
     pend: String,
+    /// `(offset in pend, offset in src)` where each text event of `pend`
+    /// starts.
+    pend_src: Vec<(usize, usize)>,
     bold: u32,
     italic: u32,
     strike: u32,
@@ -181,14 +190,16 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(ctx: &'a ParseContext<'a>) -> Self {
+    fn new(src: &'a str, ctx: &'a ParseContext<'a>) -> Self {
         Self {
+            src,
             ctx,
             root: Vec::new(),
             frames: Vec::new(),
             depth: 0,
             inl: Vec::new(),
             pend: String::new(),
+            pend_src: Vec::new(),
             bold: 0,
             italic: 0,
             strike: 0,
@@ -249,18 +260,41 @@ impl<'a> Builder<'a> {
             return;
         }
         let text = std::mem::take(&mut self.pend);
-        match self.link.clone() {
-            Some(Some(url)) => self.push_inline(text, InlineKind::Link(url)),
-            Some(None) => self.push_inline(text, InlineKind::Plain),
+        let map = std::mem::take(&mut self.pend_src);
+        let kind = match &self.link {
+            Some(Some(url)) => InlineKind::Link(Arc::clone(url)),
+            Some(None) => InlineKind::Plain,
             None => {
-                let style = self.style();
-                scan_text(&text, style, self.ctx, &mut self.inl);
+                let (src, style) = (self.src, self.style());
+                // The character before `at` in the original text: at the
+                // start of a text event it is the source's, not `pend`'s.
+                let before = |at: usize| {
+                    let seg = map.partition_point(|&(p, _)| p <= at).checked_sub(1);
+                    match seg.map(|i| map[i]) {
+                        Some((p, s)) if p == at => src[..s].chars().next_back(),
+                        _ => text[..at].chars().next_back(),
+                    }
+                };
+                scan_text(&text, &before, style, self.ctx, &mut self.inl);
+                return;
             }
-        }
+        };
+        self.push_inline(text, kind);
     }
 
-    fn event(&mut self, ev: Event) {
-        if !matches!(ev, Event::Text(_)) {
+    fn push_text(&mut self, t: &str, range: Range<usize>) {
+        self.pend_src.push((self.pend.len(), range.start));
+        self.pend.push_str(t);
+    }
+
+    fn event(&mut self, ev: Event, range: Range<usize>) {
+        // Inline HTML inside a link is part of the link's text.
+        let joins = match ev {
+            Event::Text(_) => true,
+            Event::InlineHtml(_) => self.link.is_some(),
+            _ => false,
+        };
+        if !joins {
             self.flush_text();
         }
         // An image's children are its alt text.
@@ -281,8 +315,9 @@ impl<'a> Builder<'a> {
             Event::End(end) => self.end(end),
             Event::Text(t) => match &mut self.code {
                 Some((_, buf)) => buf.push_str(&t),
-                None => self.pend.push_str(&t),
+                None => self.push_text(&t, range),
             },
+            Event::InlineHtml(t) if self.link.is_some() => self.push_text(&t, range),
             Event::Code(t) => {
                 let kind = InlineKind::Code;
                 self.push_inline(t.into_string(), kind);
@@ -375,7 +410,7 @@ impl<'a> Builder<'a> {
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
             Tag::Link { dest_url, .. } => {
-                self.link = Some(allowed_link(&dest_url).then(|| dest_url.into_string()));
+                self.link = Some(allowed_link(&dest_url).then(|| Arc::from(&*dest_url)));
             }
             Tag::Image { dest_url, .. } => {
                 self.image = Some((dest_url.into_string(), String::new()));
@@ -469,7 +504,8 @@ impl<'a> Builder<'a> {
     }
 }
 
-fn allowed_link(url: &str) -> bool {
+/// Only http, https and mailto links are followed.
+pub(crate) fn allowed_link(url: &str) -> bool {
     match url.split_once(':') {
         Some((scheme, _)) => ["http", "https", "mailto"]
             .iter()
@@ -486,53 +522,110 @@ fn plain(text: &str, style: InlineStyle) -> Inline {
     }
 }
 
+const MAILTO: &str = "mailto:";
+
+/// The character before a position in the original text; `None` at its start.
+type Before<'b> = &'b dyn Fn(usize) -> Option<char>;
+
 /// Convert one run of ordinary text into inlines: URLs first, then
-/// channel links, mentions and emoji in the remainder.
-fn scan_text(text: &str, style: InlineStyle, ctx: &ParseContext, out: &mut Vec<Inline>) {
+/// channel links, mentions and emoji in the remainder. A URL span is opaque.
+fn scan_text(
+    text: &str,
+    before: Before,
+    style: InlineStyle,
+    ctx: &ParseContext,
+    out: &mut Vec<Inline>,
+) {
     let mut finder = linkify::LinkFinder::new();
-    finder.kinds(&[linkify::LinkKind::Url]);
+    finder.kinds(&[linkify::LinkKind::Url, linkify::LinkKind::Email]);
     finder.url_must_have_scheme(false);
     let mut from = 0;
     for span in finder.spans(text) {
-        if span.kind().is_none() {
-            continue;
+        let mut start = span.start();
+        match span.kind() {
+            None => continue,
+            // linkify finds the address; a `mailto:` before it joins the span.
+            Some(linkify::LinkKind::Email) => {
+                let head = start.checked_sub(MAILTO.len()).filter(|&h| h >= from);
+                let is_mailto = |&h: &usize| {
+                    text.get(h..start)
+                        .is_some_and(|t| t.eq_ignore_ascii_case(MAILTO))
+                };
+                match head.filter(is_mailto) {
+                    Some(h) => start = h,
+                    None => continue,
+                }
+            }
+            Some(_) => {}
         }
-        let url = span.as_str();
+        let url = &text[start..span.end()];
         let lower = url.to_ascii_lowercase();
-        let full = if lower.starts_with("http://") || lower.starts_with("https://") {
-            url.to_owned()
-        } else if lower.starts_with("www.") {
-            format!("https://{url}")
-        } else {
+        let kind = if lower.starts_with("www.") {
+            InlineKind::Link(format!("https://{url}").into())
+        } else if !has_scheme(url) {
             continue;
+        } else if allowed_link(url) {
+            InlineKind::Link(url.into())
+        } else {
+            InlineKind::Plain
         };
-        scan_plain(&text[from..span.start()], style, ctx, out);
+        scan_plain(text, from..start, before, style, ctx, out);
         out.push(Inline {
             text: url.to_owned(),
             style,
-            kind: InlineKind::Link(full),
+            kind,
         });
         from = span.end();
     }
-    scan_plain(&text[from..], style, ctx, out);
+    scan_plain(text, from..text.len(), before, style, ctx, out);
+}
+
+/// `scheme:` at the start, as in `ftp://x` or `mailto:a@b`.
+fn has_scheme(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
-fn scan_plain(text: &str, style: InlineStyle, ctx: &ParseContext, out: &mut Vec<Inline>) {
+/// A combining mark belongs to the letter before it.
+fn is_combining(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}'
+        | '\u{1AB0}'..='\u{1AFF}'
+        | '\u{1DC0}'..='\u{1DFF}'
+        | '\u{20D0}'..='\u{20FF}'
+        | '\u{FE20}'..='\u{FE2F}')
+}
+
+/// A mention or channel link may start after this character (the webapp's
+/// rule): anything but a letter, digit, `_`, `.` or `-`.
+fn is_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|p| !(p.is_alphanumeric() || is_combining(p) || matches!(p, '_' | '.' | '-')))
+}
+
+fn scan_plain(
+    full: &str,
+    range: Range<usize>,
+    before: Before,
+    style: InlineStyle,
+    ctx: &ParseContext,
+    out: &mut Vec<Inline>,
+) {
     let mut buf = String::new();
-    let mut prev: Option<char> = None;
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
+    let mut i = range.start;
+    while i < range.end {
+        let rest = &full[i..range.end];
         let c = rest.chars().next().unwrap_or(' ');
         let found = match c {
-            '~' if prev.is_none_or(|p| p.is_whitespace() || p.is_ascii_punctuation()) => {
-                channel_at(rest, ctx)
-            }
-            '@' if prev.is_none_or(|p| !p.is_alphanumeric()) => mention_at(rest),
+            '~' if is_boundary(before(i)) => channel_at(rest, ctx),
+            '@' if is_boundary(before(i)) => mention_at(rest),
             ':' => emoji_at(rest, ctx),
             _ => None,
         };
@@ -546,12 +639,10 @@ fn scan_plain(text: &str, style: InlineStyle, ctx: &ParseContext, out: &mut Vec<
                     style,
                     kind,
                 });
-                prev = rest[..len].chars().last();
                 i += len;
             }
             None => {
                 buf.push(c);
-                prev = Some(c);
                 i += c.len_utf8();
             }
         }
@@ -589,12 +680,15 @@ fn mention_at(rest: &str) -> Found {
     if name.is_empty() {
         return None;
     }
-    let special = matches!(name, "here" | "channel" | "all");
+    // Usernames are case-insensitive: the kind carries the lowercase name,
+    // the text what was written.
+    let lower = name.to_ascii_lowercase();
+    let special = matches!(lower.as_str(), "here" | "channel" | "all");
     Some((
         1 + name.len(),
         format!("@{name}"),
         InlineKind::Mention {
-            name: name.to_owned(),
+            name: lower,
             special,
         },
     ))

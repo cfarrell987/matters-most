@@ -215,3 +215,64 @@ fn token_colors_contrast_with_the_code_background() {
         }
     }
 }
+
+#[test]
+fn own_mention_is_case_insensitive() {
+    assert!(highlights_mention("alice", false, "Alice"));
+    assert!(highlights_mention("ALICE", false, "alice"));
+    assert!(highlights_mention("bob", true, "alice"));
+    assert!(!highlights_mention("bob", false, "alice"));
+    assert!(!highlights_mention("alice", false, ""));
+}
+
+#[test]
+fn attachment_bar_uses_normalised_color() {
+    assert_eq!(bar_rgb(Some("#ff0000")), Some(Color::from_rgb8(255, 0, 0)));
+    assert_eq!(
+        bar_rgb(Some("#2eb886")),
+        Some(Color::from_rgb8(0x2e, 0xb8, 0x86))
+    );
+    assert_eq!(bar_rgb(Some("#f00")), None);
+    assert_eq!(bar_rgb(None), None);
+}
+
+#[test]
+fn attachment_images_render_inside_the_attachment_only() {
+    use mm_core::{Attachment, ImageRef, RichPost};
+    let ext = |u: &str| ImageRef {
+        key: MediaKey::External(u.into()),
+        width: 0,
+        height: 0,
+        link: Some(u.into()),
+    };
+    let img_block = |u: &str| Block::Image {
+        url: u.into(),
+        alt: String::new(),
+    };
+    let rich = RichPost {
+        blocks: vec![img_block("https://e/body.png")],
+        jumbo: false,
+        images: vec![
+            ext("https://e/body.png"),
+            ext("https://e/att.png"),
+            ext("https://e/embed.png"),
+        ],
+        attachments: vec![Attachment {
+            color: None,
+            pretext: vec![],
+            author_name: String::new(),
+            title: String::new(),
+            title_link: None,
+            text: vec![img_block("https://e/att.png")],
+            fields: vec![],
+            image: None,
+            thumb: None,
+            footer: String::new(),
+            actions: vec![],
+        }],
+        files: vec![],
+        media: vec![],
+    };
+    let loose: Vec<_> = loose_images(&rich).map(|i| &i.key).collect();
+    assert_eq!(loose, [&MediaKey::External("https://e/embed.png".into())]);
+}
