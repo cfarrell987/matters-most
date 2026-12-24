@@ -113,25 +113,59 @@ async fn test_team(client: &Client) -> Team {
 }
 
 /// Waits up to `secs` for an event accepted by `pick`.
-async fn wait_for<T>(
+async fn try_wait_for<T>(
     ws: &mut WsConnection,
     secs: u64,
-    what: &str,
     mut pick: impl FnMut(WsEvent) -> Option<T>,
-) -> T {
+) -> Option<T> {
     let wait = async {
         while let Some(event) = ws.next_event().await {
             if let Ok(event) = event
                 && let Some(found) = pick(event)
             {
-                return found;
+                return Some(found);
             }
         }
-        panic!("socket closed before {what}");
+        None
     };
     tokio::time::timeout(Duration::from_secs(secs), wait)
         .await
-        .unwrap_or_else(|_| panic!("no {what} within {secs}s"))
+        .ok()
+        .flatten()
+}
+
+/// Like `try_wait_for` but panics on timeout or a closed socket.
+async fn wait_for<T>(
+    ws: &mut WsConnection,
+    secs: u64,
+    what: &str,
+    pick: impl FnMut(WsEvent) -> Option<T>,
+) -> T {
+    try_wait_for(ws, secs, pick)
+        .await
+        .unwrap_or_else(|| panic!("no {what} within {secs}s"))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+async fn raw_get_user_id(url: &str, token: &str, username: &str) -> String {
+    let user: serde_json::Value = reqwest::Client::new()
+        .get(format!("{url}/api/v4/users/username/{username}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    user["id"].as_str().unwrap().to_string()
 }
 
 /// Raw REST call for test setup the client has no method for.
@@ -282,13 +316,11 @@ async fn live_category_update_event() {
     edited.channel_ids = vec![town_square.id.clone()];
     let result = alice.update_sidebar_category(&edited).await;
     let seen = if result.is_ok() {
-        Some(
-            wait_for(&mut ws, 5, "CategoriesUpdated", |e| match e {
-                WsEvent::CategoriesUpdated(c) if c.iter().any(|c| c.id == original.id) => Some(c),
-                _ => None,
-            })
-            .await,
-        )
+        try_wait_for(&mut ws, 5, |e| match e {
+            WsEvent::CategoriesUpdated(c) if c.iter().any(|c| c.id == original.id) => Some(c),
+            _ => None,
+        })
+        .await
     } else {
         None
     };
@@ -296,7 +328,7 @@ async fn live_category_update_event() {
     let restored = alice.update_sidebar_category(&original).await;
     result.unwrap();
     restored.unwrap();
-    let seen = seen.unwrap();
+    let seen = seen.expect("no CategoriesUpdated within 5s");
     let updated = seen.iter().find(|c| c.id == original.id).unwrap();
     assert_eq!(updated.channel_ids, vec![town_square.id.clone()]);
 }
@@ -315,26 +347,4 @@ async fn live_preferences_and_status_parse() {
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].user_id, me.id);
     assert!(!statuses[0].status.is_empty());
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
-async fn raw_get_user_id(url: &str, token: &str, username: &str) -> String {
-    let user: serde_json::Value = reqwest::Client::new()
-        .get(format!("{url}/api/v4/users/username/{username}"))
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    user["id"].as_str().unwrap().to_string()
 }
