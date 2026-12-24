@@ -4,7 +4,7 @@ use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::error::{ApiError, MFA_REQUIRED_ERROR_ID};
-use crate::models::{ApiErrorBody, User};
+use crate::models::{ApiErrorBody, Channel, Post, PostList, Team, User};
 
 /// Trims, defaults to https, keeps any subpath, and ensures a trailing slash.
 pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
@@ -104,13 +104,22 @@ impl Client {
         Ok(user)
     }
 
-    #[allow(dead_code)] // used by endpoint methods added in Task 3
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let request = self.http.get(self.endpoint(path)?);
         Self::decode(self.send(request).await?).await
     }
 
-    #[allow(dead_code)] // used by endpoint methods added in Task 3
+    pub(crate) async fn get_with_query<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, ApiError> {
+        let mut url = self.endpoint(path)?;
+        url.query_pairs_mut().extend_pairs(query);
+        let request = self.http.get(url);
+        Self::decode(self.send(request).await?).await
+    }
+
     pub(crate) async fn post<B: Serialize + ?Sized, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -118,6 +127,72 @@ impl Client {
     ) -> Result<T, ApiError> {
         let request = self.http.post(self.endpoint(path)?).json(body);
         Self::decode(self.send(request).await?).await
+    }
+
+    pub async fn me(&self) -> Result<User, ApiError> {
+        self.get("users/me").await
+    }
+
+    pub async fn my_teams(&self) -> Result<Vec<Team>, ApiError> {
+        self.get("users/me/teams").await
+    }
+
+    pub async fn my_channels(&self, team_id: &str) -> Result<Vec<Channel>, ApiError> {
+        self.get(&format!("users/me/teams/{team_id}/channels"))
+            .await
+    }
+
+    pub async fn users_by_ids(&self, ids: &[String]) -> Result<Vec<User>, ApiError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.post("users/ids", ids).await
+    }
+
+    pub async fn channel_posts(
+        &self,
+        channel_id: &str,
+        page: u32,
+        per_page: u32,
+    ) -> Result<PostList, ApiError> {
+        self.get_with_query(
+            &format!("channels/{channel_id}/posts"),
+            &[
+                ("page", page.to_string()),
+                ("per_page", per_page.to_string()),
+            ],
+        )
+        .await
+    }
+
+    pub async fn channel_posts_since(
+        &self,
+        channel_id: &str,
+        since_ms: i64,
+    ) -> Result<PostList, ApiError> {
+        self.get_with_query(
+            &format!("channels/{channel_id}/posts"),
+            &[("since", since_ms.to_string())],
+        )
+        .await
+    }
+
+    pub async fn create_post(
+        &self,
+        channel_id: &str,
+        message: &str,
+        root_id: Option<&str>,
+    ) -> Result<Post, ApiError> {
+        let mut body = serde_json::json!({ "channel_id": channel_id, "message": message });
+        if let Some(root_id) = root_id {
+            body["root_id"] = root_id.into();
+        }
+        self.post("posts", &body).await
+    }
+
+    pub async fn logout(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self.post("users/logout", &serde_json::json!({})).await?;
+        Ok(())
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
