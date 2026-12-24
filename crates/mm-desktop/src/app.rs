@@ -1,7 +1,6 @@
 //! Application state and the `update` / `view` entry points iced calls.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 use std::{fmt, io};
@@ -42,47 +41,70 @@ pub struct App {
     /// Last measured height of each post that has been on screen, with
     /// what it was measured against.
     heights: HashMap<String, Height>,
+    /// Sizes of posts reported by their measuring sensors, not shown yet:
+    /// their showing sensors anticipate that far.
+    pending: HashMap<String, f32>,
     /// Window width the heights were measured at: posts re-wrap when it
     /// changes. The list's width is the window's less fixed columns.
     window_width: Option<f32>,
     /// Opens a URL in the system browser (a recorder in tests).
     open_url: fn(&str) -> io::Result<()>,
+    /// The window's display scale factor, once known; sent to the engine.
+    scale: Option<f32>,
 }
 
-/// A post's measured height and what it was measured against. A new body
-/// (an edit) or a change in its media's states makes it stale.
+/// A post's last measured height and the body it was measured with.
+///
+/// A hidden post whose size may have changed since (an edit, an image that
+/// loaded, a new window width) is marked `stale` but keeps its height: the
+/// list goes on using it for spacers, so far-away posts stay collapsed and
+/// nothing below the viewport jumps. A spacer coming near drops the heights
+/// it stands for, and the posts are measured afresh.
 pub struct Height {
     pub px: f32,
+    pub stale: bool,
     body: Arc<RichPost>,
-    media: u64,
 }
 
 impl Height {
-    fn new(px: f32, post: &PostItem, media: &HashMap<MediaKey, MediaState>) -> Height {
+    fn new(px: f32, post: &PostItem) -> Height {
         Height {
             px,
+            stale: false,
             body: post.body.clone(),
-            media: media_stamp(&post.body.media, media),
         }
     }
 }
 
-/// A fingerprint of the states of `keys`: it changes when any of them is
-/// fetched, loads (with its size), fails or is evicted.
-fn media_stamp(keys: &[MediaKey], media: &HashMap<MediaKey, MediaState>) -> u64 {
-    if keys.is_empty() {
-        return 0;
-    }
-    let mut h = DefaultHasher::new();
-    for key in keys {
-        match media.get(key) {
-            None => 0u8.hash(&mut h),
-            Some(MediaState::Loading) => 1u8.hash(&mut h),
-            Some(MediaState::Ready(img)) => (2u8, img.width, img.height).hash(&mut h),
-            Some(MediaState::Failed) => 3u8.hash(&mut h),
+/// Whether any of `keys` became `Ready` (or `Ready` at another size)
+/// between `old` and `new`: the post's images then take their real size.
+/// A key going from `Ready` to absent (evicted) does not count: a post is
+/// only shown again after re-fetching it, at the same size.
+fn became_ready(
+    keys: &[MediaKey],
+    old: &HashMap<MediaKey, MediaState>,
+    new: &HashMap<MediaKey, MediaState>,
+) -> bool {
+    keys.iter().any(|key| match (old.get(key), new.get(key)) {
+        (Some(MediaState::Ready(a)), Some(MediaState::Ready(b))) => {
+            (a.width, a.height) != (b.width, b.height)
         }
-    }
-    h.finish()
+        (_, Some(MediaState::Ready(_))) => true,
+        _ => false,
+    })
+}
+
+/// The keys of `post` a showing asks the engine for: absent ones (never
+/// loaded, or evicted) to fetch, `Ready` ones to mark as used. Loading and
+/// Failed keys need nothing.
+fn wanted_media<'a>(
+    post: &'a PostItem,
+    media: &'a HashMap<MediaKey, MediaState>,
+) -> impl Iterator<Item = &'a MediaKey> {
+    post.body
+        .media
+        .iter()
+        .filter(|k| matches!(media.get(*k), None | Some(MediaState::Ready(_))))
 }
 
 fn open_in_browser(url: &str) -> io::Result<()> {
@@ -114,6 +136,8 @@ pub enum Message {
     SystemTheme(Mode),
     /// A post's sensor saw it come near the viewport, with its size.
     PostShown(String, Size),
+    /// An unmeasured post reported its size, wherever it is in the list.
+    PostMeasured(String, Size),
     /// A visible post changed size.
     PostResized(String, Size),
     PostHidden(String),
@@ -127,8 +151,13 @@ pub enum Message {
     /// The window's new size (the list width follows its width).
     WindowResized(Size),
     /// Every 30 s while signed in: mark what is on screen as used, so the
-    /// engine's stale-media sweep never takes a visible image.
+    /// engine's stale-media sweep never takes a visible image, and fetch
+    /// any of its images that are absent.
     MediaTick,
+    /// The main window opened: its scale factor is asked for.
+    WindowOpened(iced::window::Id),
+    /// The window's display scale factor, at start-up and when it changes.
+    ScaleFactor(f32),
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -158,6 +187,9 @@ impl fmt::Debug for Message {
             Message::PostShown(id, size) => {
                 f.debug_tuple("PostShown").field(id).field(size).finish()
             }
+            Message::PostMeasured(id, size) => {
+                f.debug_tuple("PostMeasured").field(id).field(size).finish()
+            }
             Message::PostResized(id, size) => {
                 f.debug_tuple("PostResized").field(id).field(size).finish()
             }
@@ -169,6 +201,8 @@ impl fmt::Debug for Message {
                 .finish(),
             Message::WindowResized(size) => f.debug_tuple("WindowResized").field(size).finish(),
             Message::MediaTick => f.write_str("MediaTick"),
+            Message::WindowOpened(id) => f.debug_tuple("WindowOpened").field(id).finish(),
+            Message::ScaleFactor(s) => f.debug_tuple("ScaleFactor").field(s).finish(),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -210,14 +244,22 @@ impl App {
             theme: None,
             visible: HashSet::new(),
             heights: HashMap::new(),
+            pending: HashMap::new(),
             window_width: None,
             open_url: open_in_browser,
+            scale: None,
         }
     }
 
-    /// Start-up: the app plus a query for the OS colour scheme.
+    /// Start-up: the app plus queries for the OS colour scheme and the
+    /// window's scale factor (also asked for when the window opens, in case
+    /// it is not open yet).
     pub fn boot() -> (App, Task<Message>) {
-        (App::new(), iced::system::theme().map(Message::SystemTheme))
+        let scale = iced::window::latest()
+            .and_then(iced::window::scale_factor)
+            .map(Message::ScaleFactor);
+        let theme = iced::system::theme().map(Message::SystemTheme);
+        (App::new(), Task::batch([theme, scale]))
     }
 
     /// The theme for iced: `None` (follow the OS) until the scheme is reported.
@@ -227,7 +269,12 @@ impl App {
 
     pub fn update(&mut self, m: Message) -> Task<Message> {
         match m {
-            Message::EngineReady(intents) => self.intents = Some(intents),
+            Message::EngineReady(intents) => {
+                self.intents = Some(intents);
+                if let Some(scale) = self.scale {
+                    self.send(Intent::SetScale(scale));
+                }
+            }
             Message::Engine(Output::View(view)) => self.apply_view(view),
             Message::Engine(Output::SendOk) => {
                 self.send_error = None;
@@ -279,26 +326,28 @@ impl App {
             Message::SystemTheme(mode) => self.theme = Some(Theme::default(mode)),
             Message::PostShown(id, size) => {
                 self.record_height(&id, size.height);
-                // Every showing: absent keys (never loaded, or evicted) are
-                // fetched, `Ready` ones are marked as used so the cache
-                // evicts least-recently shown first. Loading and Failed keys
-                // need nothing.
+                // Every showing asks for the post's media, so evicted images
+                // come back and the cache evicts least-recently shown first.
                 let media: Vec<MediaKey> = self
                     .view
                     .posts
                     .iter()
                     .find(|p| p.id == id)
                     .into_iter()
-                    .flat_map(|p| &p.body.media)
-                    .filter(|k| {
-                        matches!(self.view.media.get(*k), None | Some(MediaState::Ready(_)))
-                    })
+                    .flat_map(|p| wanted_media(p, &self.view.media))
                     .cloned()
                     .collect();
                 if !media.is_empty() {
                     self.send(Intent::LoadMedia(media));
                 }
                 self.visible.insert(id);
+            }
+            Message::PostMeasured(id, size) => {
+                // Only a size: the post is shown (and its media asked for)
+                // once its showing sensor finds it near the viewport.
+                if !self.heights.contains_key(&id) && self.view.posts.iter().any(|p| p.id == id) {
+                    self.pending.insert(id, size.height);
+                }
             }
             Message::PostResized(id, size) => self.record_height(&id, size.height),
             Message::PostHidden(id) => {
@@ -320,13 +369,26 @@ impl App {
             Message::WindowResized(size) => {
                 if self.window_width != Some(size.width) {
                     self.window_width = Some(size.width);
-                    // Every post re-wraps. Visible ones keep theirs: their
-                    // sensors report any new size (`on_resize`).
-                    let visible = &self.visible;
-                    self.heights.retain(|id, _| visible.contains(id));
+                    // Every post re-wraps. Visible ones report their new
+                    // size themselves (`on_resize`); hidden ones keep the
+                    // old height until measured again.
+                    for (id, height) in &mut self.heights {
+                        if !self.visible.contains(id) {
+                            height.stale = true;
+                        }
+                    }
                 }
             }
-            Message::MediaTick => self.retouch_visible_media(),
+            Message::MediaTick => self.request_visible_media(),
+            Message::WindowOpened(id) => {
+                return iced::window::scale_factor(id).map(Message::ScaleFactor);
+            }
+            Message::ScaleFactor(scale) => {
+                if self.scale != Some(scale) {
+                    self.scale = Some(scale);
+                    self.send(Intent::SetScale(scale));
+                }
+            }
             Message::Noop => {}
         }
         Task::none()
@@ -336,40 +398,50 @@ impl App {
     /// A report for a post no longer in the view is stale and dropped.
     fn record_height(&mut self, id: &str, px: f32) {
         if let Some(post) = self.view.posts.iter().find(|p| p.id == id) {
-            let height = Height::new(px, post, &self.view.media);
+            let height = Height::new(px, post);
+            self.pending.remove(id);
             self.heights.insert(post.id.clone(), height);
         }
     }
 
-    /// After a view for the same channel: drops the heights of posts whose
-    /// body or media changed since they were measured, so they render in
-    /// full and are measured again. Visible posts keep their height (their
-    /// sensors report any new size) but are re-stamped.
+    /// After a view for the same channel: marks the heights of hidden posts
+    /// that were edited, or whose images became ready, as stale (see
+    /// [`Height`]). Visible posts need nothing: their sensors report any
+    /// new size. A visible post that was edited has its media asked for at
+    /// once, so an image edited in loads while it is on screen.
     fn invalidate_heights(&mut self, old_media: &Arc<HashMap<MediaKey, MediaState>>) {
         if self.heights.is_empty() {
             return;
         }
         let media = &self.view.media;
         let media_changed = !Arc::ptr_eq(old_media, media);
+        let mut wanted = Vec::new();
         for post in &self.view.posts {
             let Some(height) = self.heights.get_mut(&post.id) else {
                 continue;
             };
             let body_changed = !Arc::ptr_eq(&height.body, &post.body);
-            let stamp = if media_changed || body_changed {
-                media_stamp(&post.body.media, media)
-            } else {
-                height.media
-            };
-            if !body_changed && stamp == height.media {
-                continue;
-            }
-            if self.visible.contains(&post.id) {
+            let visible = self.visible.contains(&post.id);
+            if body_changed {
                 height.body = post.body.clone();
-                height.media = stamp;
-            } else {
-                self.heights.remove(&post.id);
+                if visible {
+                    wanted.extend(
+                        post.body
+                            .media
+                            .iter()
+                            .filter(|k| !media.contains_key(*k))
+                            .cloned(),
+                    );
+                } else {
+                    height.stale = true;
+                }
+            } else if !visible && media_changed && became_ready(&post.body.media, old_media, media)
+            {
+                height.stale = true;
             }
+        }
+        if !wanted.is_empty() {
+            self.send(Intent::LoadMedia(wanted));
         }
     }
 
@@ -378,16 +450,17 @@ impl App {
         matches!(self.view.session, SessionState::LoggedIn { .. })
     }
 
-    /// Sends the `Ready` media of the visible posts so the engine marks them
-    /// as used; nothing if there are none.
-    fn retouch_visible_media(&self) {
+    /// The media tick: asks for the visible posts' media as a showing does,
+    /// so `Ready` images are marked as used (the stale sweep never takes
+    /// one on screen) and absent ones (evicted while on screen) are fetched
+    /// again. Nothing is sent if there are none.
+    fn request_visible_media(&self) {
         let keys: Vec<MediaKey> = self
             .view
             .posts
             .iter()
             .filter(|p| self.visible.contains(&p.id))
-            .flat_map(|p| &p.body.media)
-            .filter(|k| matches!(self.view.media.get(*k), Some(MediaState::Ready(_))))
+            .flat_map(|p| wanted_media(p, &self.view.media))
             .cloned()
             .collect();
         if !keys.is_empty() {
@@ -431,6 +504,7 @@ impl App {
             self.send_error = None;
             self.visible.clear();
             self.heights.clear();
+            self.pending.clear();
         } else {
             self.invalidate_heights(&old.media);
         }
@@ -505,6 +579,7 @@ impl App {
                 Measured {
                     visible: &self.visible,
                     heights: &self.heights,
+                    pending: &self.pending,
                 },
             ),
         }
@@ -988,14 +1063,14 @@ mod tests {
         let _ = app.update(shown("p1", 40.0));
         assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [key.clone()]));
         // It loaded, then the cache evicted it: the key is absent again.
-        let _ = app.update(Message::Engine(Output::View(Arc::new(view_with_media(
-            std::slice::from_ref(&key),
-            vec![(key.clone(), ready())],
-        )))));
-        let _ = app.update(Message::Engine(Output::View(Arc::new(view_with_media(
-            std::slice::from_ref(&key),
-            vec![],
-        )))));
+        // (The same body throughout: a new one would be an edit.)
+        for media in [vec![(key.clone(), ready())], vec![]] {
+            let view = ViewModel {
+                media: Arc::new(media.into_iter().collect()),
+                ..(*app.view).clone()
+            };
+            deliver_view(&mut app, view);
+        }
         let _ = app.update(Message::PostHidden("p1".into()));
         let _ = app.update(shown("p1", 40.0));
         assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [key.clone()]));
@@ -1027,18 +1102,20 @@ mod tests {
     }
 
     #[test]
-    fn visible_media_retouched_on_tick() {
-        let (a, b, c) = (ext("a"), ext("b"), ext("c"));
+    fn visible_media_requested_on_tick() {
+        let (a, b, c, d, e) = (ext("a"), ext("b"), ext("c"), ext("d"), ext("e"));
         let mut view = view_with_media(
             std::slice::from_ref(&a),
             vec![
                 (a.clone(), ready()),
                 (b.clone(), MediaState::Loading),
                 (c.clone(), ready()),
+                (e.clone(), MediaState::Failed),
             ],
         );
-        // p2 is still loading; p3 is ready but off screen.
-        for (id, key) in [("p2", &b), ("p3", &c)] {
+        // p2 is still loading; p3 is ready but off screen; p4's image is
+        // absent (evicted while on screen); p5's failed.
+        for (id, key) in [("p2", &b), ("p3", &c), ("p4", &d), ("p5", &e)] {
             let mut post = view.posts[0].clone();
             let mut body = (*post.body).clone();
             body.media = vec![key.clone()];
@@ -1050,16 +1127,19 @@ mod tests {
         // Nothing on screen: the tick sends nothing.
         let _ = app.update(Message::MediaTick);
         assert!(rx.try_recv().is_err());
-        let _ = app.update(shown("p1", 40.0));
-        let _ = app.update(shown("p2", 40.0));
+        for id in ["p1", "p2", "p4", "p5"] {
+            let _ = app.update(shown(id, 40.0));
+        }
         while rx.try_recv().is_ok() {}
-        // Only the visible post's `Ready` key is marked as used again.
+        // The visible posts' `Ready` key is marked as used again and the
+        // absent one fetched; Loading and Failed ones are left alone.
         let _ = app.update(Message::MediaTick);
-        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [a.clone()]));
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [a.clone(), d.clone()]));
         assert!(rx.try_recv().is_err());
         // Scrolled away: nothing is sent.
-        let _ = app.update(Message::PostHidden("p1".into()));
-        let _ = app.update(Message::PostHidden("p2".into()));
+        for id in ["p1", "p2", "p4", "p5"] {
+            let _ = app.update(Message::PostHidden(id.into()));
+        }
         let _ = app.update(Message::MediaTick);
         assert!(rx.try_recv().is_err());
     }
@@ -1145,8 +1225,28 @@ mod tests {
         assert_eq!(height(&app, "p2"), None);
     }
 
+    fn stale(app: &App, id: &str) -> bool {
+        app.heights[id].stale
+    }
+
+    /// Whether `id` is collapsed into a spacer in the list as planned.
+    fn collapsed(app: &App, id: &str) -> bool {
+        let ids = app.view.posts.iter().map(|p| p.id.as_str());
+        let i = app.view.posts.iter().position(|p| p.id == id).unwrap();
+        let measured = Measured {
+            visible: &app.visible,
+            heights: &app.heights,
+            pending: &app.pending,
+        };
+        crate::virtual_list::plan_ranges(ids, &app.visible, |id| measured.height(id))
+            .into_iter()
+            .any(|(slot, range)| {
+                matches!(slot, crate::virtual_list::Slot::Spacer(_)) && range.contains(&i)
+            })
+    }
+
     #[test]
-    fn height_dropped_on_edit() {
+    fn height_marked_stale_on_edit() {
         let (mut app, _rx) = app_with(view_with_posts(2));
         for id in ["p0", "p1"] {
             let _ = app.update(shown(id, 40.0));
@@ -1156,12 +1256,51 @@ mod tests {
         let same = (*app.view).clone();
         deliver_view(&mut app, same);
         assert_eq!(height(&app, "p0"), Some(40.0));
-        // p1 is edited: its body is a new `Arc`.
+        assert!(!stale(&app, "p0"));
+        // p1 is edited: its body is a new `Arc`. It stays collapsed at the
+        // old height, marked stale, until shown again.
         let mut view = (*app.view).clone();
         view.posts[1].body = Arc::new((*view.posts[1].body).clone());
         deliver_view(&mut app, view);
-        assert_eq!(height(&app, "p0"), Some(40.0));
-        assert_eq!(height(&app, "p1"), None);
+        assert!(!stale(&app, "p0"));
+        assert_eq!(height(&app, "p1"), Some(40.0));
+        assert!(stale(&app, "p1"));
+        assert!(collapsed(&app, "p1"));
+        // Shown again: measured afresh.
+        let _ = app.update(shown("p1", 70.0));
+        assert_eq!(height(&app, "p1"), Some(70.0));
+        assert!(!stale(&app, "p1"));
+    }
+
+    #[test]
+    fn edit_adding_an_image_to_a_visible_post_loads_it_at_once() {
+        let (a, b) = (ext("a"), ext("b"));
+        let (mut app, mut rx) = app_with(view_with_media(
+            std::slice::from_ref(&a),
+            vec![(a.clone(), ready())],
+        ));
+        let _ = app.update(shown("p1", 40.0));
+        while rx.try_recv().is_ok() {}
+        // Edited to add `b`: only the absent key is asked for, right away.
+        let mut view = (*app.view).clone();
+        let mut body = (*view.posts[0].body).clone();
+        body.media = vec![a.clone(), b.clone()];
+        view.posts[0].body = Arc::new(body);
+        deliver_view(&mut app, view);
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [b.clone()]));
+        assert!(rx.try_recv().is_err());
+        // Further views of the same body send nothing more.
+        let same = (*app.view).clone();
+        deliver_view(&mut app, same);
+        assert!(rx.try_recv().is_err());
+        // An edit of a hidden post sends nothing (it loads when shown).
+        let _ = app.update(Message::PostHidden("p1".into()));
+        let mut view = (*app.view).clone();
+        let mut body = (*view.posts[0].body).clone();
+        body.media = vec![ext("c")];
+        view.posts[0].body = Arc::new(body);
+        deliver_view(&mut app, view);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1205,18 +1344,65 @@ mod tests {
             ]),
         );
         assert_eq!(height(&app, "p1"), Some(40.0));
-        // Its image loaded: the post's height is stale.
+        assert!(!stale(&app, "p1"));
+        // Its image loaded: the post's height is stale, but still used.
         deliver_view(&mut app, with(vec![(key.clone(), ready())]));
-        assert_eq!(height(&app, "p1"), None);
-        // Measured again, then evicted: stale again.
-        let _ = app.update(shown("p1", 120.0));
+        assert_eq!(height(&app, "p1"), Some(40.0));
+        assert!(stale(&app, "p1"));
+        assert!(collapsed(&app, "p1"));
+        // Measured again (a resize report clears it too).
+        let _ = app.update(shown("p1", 100.0));
+        let _ = app.update(Message::PostResized("p1".into(), Size::new(300.0, 120.0)));
+        assert!(!stale(&app, "p1"));
         let _ = app.update(Message::PostHidden("p1".into()));
+        // Evicted: a re-show fetches it at the same size, so the height
+        // holds and the post stays collapsed.
         deliver_view(&mut app, with(vec![]));
-        assert_eq!(height(&app, "p1"), None);
+        assert_eq!(height(&app, "p1"), Some(120.0));
+        assert!(!stale(&app, "p1"));
+        assert!(collapsed(&app, "p1"));
+        // Fetched again (for another post showing it) while this one is
+        // hidden: the size is not known to match, so it is marked stale,
+        // but it keeps its height and stays collapsed.
+        deliver_view(&mut app, with(vec![(key.clone(), MediaState::Loading)]));
+        assert!(!stale(&app, "p1"));
+        deliver_view(&mut app, with(vec![(key.clone(), ready())]));
+        assert!(stale(&app, "p1"));
+        assert_eq!(height(&app, "p1"), Some(120.0));
+        assert!(collapsed(&app, "p1"));
     }
 
     #[test]
-    fn heights_cleared_on_width_change() {
+    fn stale_sweeps_never_uncollapse_hidden_posts() {
+        // Many hidden posts whose images are all evicted: every one stays
+        // collapsed into spacers, so the list stays virtualised.
+        let mut view = view_with_posts(30);
+        let keys: Vec<MediaKey> = (0..30).map(|i| ext(&format!("i{i}"))).collect();
+        for (post, key) in view.posts.iter_mut().zip(&keys) {
+            let mut body = (*post.body).clone();
+            body.media = vec![key.clone()];
+            post.body = Arc::new(body);
+        }
+        view.media = Arc::new(keys.iter().map(|k| (k.clone(), ready())).collect());
+        let (mut app, _rx) = app_with(view);
+        for i in 0..30 {
+            let id = format!("p{i}");
+            let _ = app.update(shown(&id, 40.0));
+            if i < 28 {
+                let _ = app.update(Message::PostHidden(id));
+            }
+        }
+        let mut swept = (*app.view).clone();
+        swept.media = Arc::new(HashMap::new());
+        deliver_view(&mut app, swept);
+        for i in 0..28 {
+            assert!(collapsed(&app, &format!("p{i}")), "p{i} expanded");
+        }
+        assert!(!collapsed(&app, "p29"));
+    }
+
+    #[test]
+    fn heights_marked_stale_on_width_change() {
         let (mut app, _rx) = app_with(view_with_posts(2));
         let _ = app.update(Message::WindowResized(Size::new(1000.0, 700.0)));
         let _ = app.update(shown("p0", 40.0));
@@ -1225,11 +1411,72 @@ mod tests {
         // A height-only resize leaves wrapping, and so heights, unchanged.
         let _ = app.update(Message::WindowResized(Size::new(1000.0, 500.0)));
         assert_eq!(height(&app, "p0"), Some(40.0));
-        // A new width re-wraps every post. The visible p1 keeps its height:
-        // its sensor reports the new size itself.
+        assert!(!stale(&app, "p0"));
+        // A new width re-wraps every post. The hidden p0 keeps its old
+        // height, marked stale, and stays collapsed; the visible p1's
+        // sensor reports its new size itself.
         let _ = app.update(Message::WindowResized(Size::new(800.0, 500.0)));
-        assert_eq!(height(&app, "p0"), None);
+        assert_eq!(height(&app, "p0"), Some(40.0));
+        assert!(stale(&app, "p0"));
+        assert!(collapsed(&app, "p0"));
         assert_eq!(height(&app, "p1"), Some(40.0));
+        assert!(!stale(&app, "p1"));
+        // Shown again: re-measured, no longer stale.
+        let _ = app.update(shown("p0", 55.0));
+        assert_eq!(height(&app, "p0"), Some(55.0));
+        assert!(!stale(&app, "p0"));
+    }
+
+    #[test]
+    fn measured_post_is_not_shown_until_its_showing_sensor_fires() {
+        let key = ext("i");
+        let (mut app, mut rx) = app_with(view_with_media(std::slice::from_ref(&key), vec![]));
+        let _ = app.update(Message::PostMeasured("p1".into(), Size::new(300.0, 9000.0)));
+        // A size for anticipation only: not visible, no media, no
+        // collapsing height.
+        assert_eq!(app.pending.get("p1"), Some(&9000.0));
+        assert_eq!(height(&app, "p1"), None);
+        assert!(!app.visible.contains("p1"));
+        assert!(rx.try_recv().is_err());
+        // Shown: measured for real.
+        let _ = app.update(shown("p1", 9000.0));
+        assert!(app.pending.is_empty());
+        assert_eq!(height(&app, "p1"), Some(9000.0));
+        assert!(matches!(rx.try_recv(), Ok(Intent::LoadMedia(k)) if k == [key.clone()]));
+        // A late measure report for a shown post, or one for a post not in
+        // the view, is ignored.
+        let _ = app.update(Message::PostMeasured("p1".into(), Size::new(300.0, 1.0)));
+        let _ = app.update(Message::PostMeasured("gone".into(), Size::new(300.0, 1.0)));
+        assert!(app.pending.is_empty());
+        // A channel switch forgets pending sizes.
+        let _ = app.update(Message::PostHidden("p1".into()));
+        app.pending.insert("p1".into(), 5.0);
+        let other = ViewModel {
+            open_channel: Some("c2".into()),
+            ..logged_in_view()
+        };
+        deliver_view(&mut app, other);
+        assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn scale_factor_sent_to_engine_once_known() {
+        // Reported before the engine is up: sent once it is.
+        let mut app = App::new();
+        let _ = app.update(Message::ScaleFactor(1.0));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _ = app.update(Message::EngineReady(tx));
+        assert!(matches!(rx.try_recv(), Ok(Intent::SetScale(s)) if s == 1.0));
+        // The same scale again sends nothing; a new one is sent.
+        let _ = app.update(Message::ScaleFactor(1.0));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::ScaleFactor(1.5));
+        assert!(matches!(rx.try_recv(), Ok(Intent::SetScale(s)) if s == 1.5));
+        assert!(rx.try_recv().is_err());
+        // Before any report, the engine is not told anything.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _ = App::new().update(Message::EngineReady(tx));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

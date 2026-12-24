@@ -16,7 +16,7 @@ use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamIt
 
 use crate::app::Message;
 use crate::rich_view::{ImageHandles, post_body};
-use crate::virtual_list::{Measured, Slot, anticipate_for, plan_ranges};
+use crate::virtual_list::{MEASURE_ANTICIPATE, Measured, Slot, anticipate_for, plan_ranges};
 
 const TEAM_COLUMN_WIDTH: f32 = 64.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
@@ -340,13 +340,25 @@ fn centre<'a>(
             Slot::Post(i) => {
                 let post = &vm.posts[i];
                 let id = post.id.as_str();
-                sensor(post_row(post, vm, images, theme))
+                let shown = sensor(post_row(post, vm, images, theme))
                     .key_ref(id)
-                    .anticipate(anticipate_for(ANTICIPATE, measured.height(id)))
+                    .anticipate(anticipate_for(ANTICIPATE, measured.reach(id)))
                     .on_show(move |size| Message::PostShown(id.to_owned(), size))
                     .on_resize(move |size| Message::PostResized(id.to_owned(), size))
-                    .on_hide(Message::PostHidden(post.id.clone()))
-                    .into()
+                    .on_hide(Message::PostHidden(post.id.clone()));
+                if measured.needs_measure(id) {
+                    // Reports the size from anywhere, for the inner sensor's
+                    // anticipation. Gone once measured: its own key type
+                    // gives the inner sensor fresh state then, so it checks
+                    // again with the full height.
+                    sensor(shown)
+                        .key(MeasureKey::of(id))
+                        .anticipate(MEASURE_ANTICIPATE)
+                        .on_show(move |size| Message::PostMeasured(id.to_owned(), size))
+                        .into()
+                } else {
+                    shown.into()
+                }
             }
             Slot::Spacer(height) => {
                 let first = vm.posts[range.start].id.as_str();
@@ -401,10 +413,24 @@ struct SpacerKey(u64);
 
 impl SpacerKey {
     fn of(first: &str) -> SpacerKey {
-        let mut h = DefaultHasher::new();
-        first.hash(&mut h);
-        SpacerKey(h.finish())
+        SpacerKey(hash_id(first))
     }
+}
+
+/// A measuring sensor's key: a hash of its post's id.
+#[derive(Clone, PartialEq)]
+struct MeasureKey(u64);
+
+impl MeasureKey {
+    fn of(id: &str) -> MeasureKey {
+        MeasureKey(hash_id(id))
+    }
+}
+
+fn hash_id(id: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
 }
 
 /// A system post's text: its paragraphs joined by spaces.

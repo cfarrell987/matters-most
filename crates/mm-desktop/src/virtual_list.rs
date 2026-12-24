@@ -1,6 +1,6 @@
 //! Which posts of the open channel render in full and which collapse into
 //! spacers. A post renders in full when it is visible or has never been
-//! measured; consecutive posts that are neither collapse into spacers of
+//! shown; consecutive posts that are neither collapse into spacers of
 //! their summed height.
 
 use std::collections::{HashMap, HashSet};
@@ -12,15 +12,34 @@ use crate::app::Height;
 #[derive(Clone, Copy)]
 pub struct Measured<'a> {
     pub visible: &'a HashSet<String>,
+    /// Heights of posts that have been shown (possibly stale).
     pub heights: &'a HashMap<String, Height>,
+    /// Sizes of posts measured where they are but not shown yet.
+    pub pending: &'a HashMap<String, f32>,
 }
 
 impl Measured<'_> {
-    /// The last measured height of a post, if it is still current.
+    /// The last height a post was shown at: hidden, it collapses to it.
     pub fn height(&self, id: &str) -> Option<f32> {
         self.heights.get(id).map(|h| h.px)
     }
+
+    /// The best known height of a post, for its sensor's anticipation.
+    pub fn reach(&self, id: &str) -> Option<f32> {
+        self.height(id).or_else(|| self.pending.get(id).copied())
+    }
+
+    /// Whether a post's size is unknown. It then needs a sensor that
+    /// reports its size wherever it is ([`MEASURE_ANTICIPATE`]): without a
+    /// height, its showing sensor would miss it if it were taller than the
+    /// viewport plus twice the anticipation distance.
+    pub fn needs_measure(&self, id: &str) -> bool {
+        self.reach(id).is_none()
+    }
 }
+
+/// Anticipation of a measuring sensor: it reports wherever the post is.
+pub const MEASURE_ANTICIPATE: f32 = f32::INFINITY;
 
 /// How close (px) a sensor's widget must be to the viewport to count as shown.
 ///
@@ -202,6 +221,38 @@ mod tests {
         assert_eq!(anticipate_for(600.0, Some(50.0)), 600.0);
         assert_eq!(anticipate_for(100.0, Some(2399.0)), 2399.0);
         assert_eq!(anticipate_for(600.0, Some(5000.0)), 5000.0);
+    }
+
+    #[test]
+    fn unmeasured_post_measures_then_anticipates_its_own_height() {
+        let visible = HashSet::new();
+        let heights = HashMap::new();
+        let mut pending = HashMap::new();
+        let measured = Measured {
+            visible: &visible,
+            heights: &heights,
+            pending: &pending,
+        };
+        // Unknown size: a measuring sensor, which reports from any distance.
+        assert!(measured.needs_measure("tall"));
+        assert_eq!(measured.reach("tall"), None);
+        assert_eq!(MEASURE_ANTICIPATE, f32::INFINITY);
+        // Measured at 9000 px, taller than any viewport plus twice the
+        // base distance: its showing sensor now anticipates that much, so
+        // it is shown wherever it spans the viewport. Not collapsed: it
+        // has not been shown.
+        pending.insert("tall".to_string(), 9000.0);
+        let measured = Measured {
+            visible: &visible,
+            heights: &heights,
+            pending: &pending,
+        };
+        assert!(!measured.needs_measure("tall"));
+        assert_eq!(measured.reach("tall"), Some(9000.0));
+        assert_eq!(anticipate_for(600.0, measured.reach("tall")), 9000.0);
+        assert_eq!(measured.height("tall"), None);
+        let plan = plan_ranges(["tall"], &visible, |id| measured.height(id));
+        assert_eq!(plan, [(Slot::Post(0), 0..1)]);
     }
 
     #[test]

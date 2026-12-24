@@ -17,6 +17,22 @@ use crate::bridge::{engine_subscription, focus_subscription};
 /// stale ones on the same cadence.
 const MEDIA_TICK: Duration = Duration::from_secs(30);
 
+/// Window events that bear on the display scale: an opened window has its
+/// scale factor asked for; a changed one is reported directly.
+fn scale_events(
+    event: iced::Event,
+    _status: iced::event::Status,
+    id: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Opened { .. }) => Some(Message::WindowOpened(id)),
+        iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
+            Some(Message::ScaleFactor(scale))
+        }
+        _ => None,
+    }
+}
+
 fn main() -> iced::Result {
     // glibc gives each thread that allocates under contention its own arena
     // (up to 8 per core), and decode threads otherwise grow extra arenas
@@ -44,6 +60,7 @@ fn main() -> iced::Result {
                 focus_subscription(),
                 iced::system::theme_changes().map(Message::SystemTheme),
                 iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
+                iced::event::listen_with(scale_events),
                 media_tick,
             ])
         })
