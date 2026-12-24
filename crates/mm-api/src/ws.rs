@@ -99,8 +99,13 @@ pub struct WsConnection {
 
 impl WsConnection {
     pub async fn connect(server: &Url, token: &str) -> Result<WsConnection, ApiError> {
+        Self::connect_url(&websocket_url(server), token).await
+    }
+
+    /// Connects to an exact `ws(s)://` URL with the bearer token.
+    pub async fn connect_url(url: &Url, token: &str) -> Result<WsConnection, ApiError> {
         ensure_crypto_provider();
-        let mut request = websocket_url(server)
+        let mut request = url
             .as_str()
             .into_client_request()
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;

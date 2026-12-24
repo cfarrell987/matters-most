@@ -107,3 +107,18 @@ async fn client_websocket_requires_token() {
     let client = Client::new("http://localhost:1/").unwrap();
     assert_eq!(client.websocket().await.err(), Some(ApiError::Unauthorized));
 }
+
+#[tokio::test]
+async fn connect_url_uses_exact_url_and_bearer_token() {
+    let hello =
+        r#"{"event":"hello","data":{"server_version":"11.4.0","connection_id":"c"},"seq":0}"#;
+    let (addr, server) = support::spawn_ws_server(vec![hello.to_string()]).await;
+    let url = Url::parse(&format!("ws://{addr}/custom/socket")).unwrap();
+    let mut conn = WsConnection::connect_url(&url, "t").await.unwrap();
+    assert!(matches!(
+        conn.next_event().await,
+        Some(Ok(WsEvent::Hello { .. }))
+    ));
+    let headers = server.await.unwrap();
+    assert_eq!(headers["authorization"], "Bearer t");
+}
