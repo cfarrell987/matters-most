@@ -19,6 +19,7 @@ syntect.workspace = true
 image.workspace = true
 jpeg-decoder.workspace = true
 png.workspace = true
+dirs.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc.workspace = true

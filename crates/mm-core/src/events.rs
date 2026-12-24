@@ -55,6 +55,9 @@ fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> 
     if is_new && !counted {
         store.apply_posted(&post, mentions);
     }
+    if is_new && !post.root_id.is_empty() {
+        store.apply_reply(&post, 1);
+    }
     let mut effects = vec![Effect::FetchMissingUsers];
     let viewing = store.focused && store.open_channel.as_deref() == Some(channel_id.as_str());
     if is_new && viewing && !mine {
@@ -117,7 +120,17 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             mentions,
             team_id,
         } => posted(store, post, &mentions, &team_id),
-        WsEvent::PostEdited(post) | WsEvent::PostDeleted(post) => {
+        WsEvent::PostEdited(post) => {
+            // Edit events may omit the thread fields: only a non-zero count
+            // is news.
+            if post.root_id.is_empty() && post.reply_count > 0 {
+                store.apply_thread_fields(&post);
+            }
+            store.upsert_post(post);
+            vec![Effect::FetchMissingUsers]
+        }
+        WsEvent::PostDeleted(post) => {
+            store.apply_post_deleted(&post);
             store.upsert_post(post);
             vec![Effect::FetchMissingUsers]
         }
@@ -174,11 +187,13 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             }
             Vec::new()
         }
-        // Handled in a later task; ignored until then.
-        WsEvent::ThreadUpdated { .. }
+        event @ (WsEvent::ThreadUpdated { .. }
         | WsEvent::ThreadFollowChanged { .. }
-        | WsEvent::ThreadReadChanged { .. }
-        | WsEvent::Other(_) => Vec::new(),
+        | WsEvent::ThreadReadChanged { .. }) => {
+            store.apply_thread_event(event);
+            Vec::new()
+        }
+        WsEvent::Other(_) => Vec::new(),
     }
 }
 
@@ -587,6 +602,86 @@ mod tests {
         );
         assert!(fx.is_empty());
         assert!(s.crt_enabled());
+    }
+
+    fn thread_event(team_id: &str, id: &str) -> WsEvent {
+        WsEvent::ThreadUpdated {
+            team_id: team_id.into(),
+            thread: mm_api::UserThread {
+                id: id.into(),
+                reply_count: 4,
+                last_reply_at: 200,
+                post: post(id, "c1", "bob"),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn thread_event_for_other_team_is_ignored() {
+        let mut s = store();
+        assert!(apply_event(&mut s, thread_event("t2", "r1")).is_empty());
+        assert!(!s.threads.contains_key("r1"));
+        let follow = |team: &str| WsEvent::ThreadFollowChanged {
+            team_id: team.into(),
+            thread_id: "r2".into(),
+            following: true,
+            reply_count: 3,
+        };
+        assert!(apply_event(&mut s, follow("t2")).is_empty());
+        assert!(!s.threads.contains_key("r2"));
+        let read = |team: &str| WsEvent::ThreadReadChanged {
+            team_id: team.into(),
+            thread_id: None,
+            timestamp: 900,
+            unread_replies: 0,
+            unread_mentions: 0,
+        };
+        apply_event(&mut s, thread_event("t1", "r1"));
+        s.threads.get_mut("r1").unwrap().unread_replies = 2;
+        apply_event(&mut s, read("t2"));
+        assert_eq!(s.threads["r1"].unread_replies, 2);
+
+        // The current team, or none, applies.
+        apply_event(&mut s, read(""));
+        assert_eq!(s.threads["r1"].unread_replies, 0);
+        apply_event(&mut s, follow("t1"));
+        assert_eq!(s.threads["r2"].following, Some(true));
+        apply_event(&mut s, thread_event("", "r3"));
+        assert_eq!(s.threads["r3"].reply_count, 4);
+    }
+
+    #[test]
+    fn reply_posted_updates_thread_summary() {
+        let mut s = store();
+        s.focused = false;
+        s.apply_thread_fields(&Post {
+            reply_count: 1,
+            last_reply_at: 20,
+            ..post("r1", "c2", "amy")
+        });
+        let reply = Post {
+            root_id: "r1".into(),
+            ..post("p1", "c2", "bob")
+        };
+        apply_event(&mut s, posted(reply.clone(), "t1"));
+        let info = &s.threads["r1"];
+        assert_eq!((info.reply_count, info.last_reply_at), (2, 100));
+        assert_eq!(info.participants, ["bob"]);
+        // The same event again is not counted twice.
+        apply_event(&mut s, posted(reply.clone(), "t1"));
+        assert_eq!(s.threads["r1"].reply_count, 2);
+
+        // Deleting the reply takes it back off, once.
+        let deleted = Post {
+            update_at: 300,
+            delete_at: 300,
+            ..reply
+        };
+        apply_event(&mut s, WsEvent::PostDeleted(deleted.clone()));
+        assert_eq!(s.threads["r1"].reply_count, 1);
+        apply_event(&mut s, WsEvent::PostDeleted(deleted));
+        assert_eq!(s.threads["r1"].reply_count, 1);
     }
 
     #[test]
