@@ -5,7 +5,7 @@
 # Usage: bench.sh ours|official
 set -u
 WHO=$1
-S=/tmp/claude-1000/s/317851958734/scratchpad
+S=${BENCH_DIR:-/tmp/mm-bench}; mkdir -p "$S"
 OUT=$S/bench-$WHO.txt
 : > $OUT
 
