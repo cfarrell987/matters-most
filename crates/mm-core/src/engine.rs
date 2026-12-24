@@ -169,7 +169,7 @@ enum TimerKind {
 
 enum Event {
     Intent(Intent),
-    Ws(Option<Result<WsEvent, ApiError>>),
+    Ws(Box<Option<Result<WsEvent, ApiError>>>),
     Timer(TimerKind),
     Shutdown,
 }
@@ -293,7 +293,7 @@ impl Engine {
                     Some(intent) => Event::Intent(intent),
                     None => Event::Shutdown,
                 },
-                ws = next_ws(&mut self.ws) => Event::Ws(ws),
+                ws = next_ws(&mut self.ws) => Event::Ws(Box::new(ws)),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
                 kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
                     Event::Timer(kind)
@@ -304,7 +304,7 @@ impl Engine {
             };
             match event {
                 Event::Intent(intent) => self.handle_intent(intent).await,
-                Event::Ws(event) => self.handle_ws(event).await,
+                Event::Ws(event) => self.handle_ws(*event).await,
                 Event::Timer(kind) => self.timer_fired(kind).await,
                 Event::Shutdown => break,
             }

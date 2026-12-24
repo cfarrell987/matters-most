@@ -69,6 +69,54 @@ pub struct Post {
     #[serde(rename = "type")]
     pub kind: String,
     pub props: serde_json::Value,
+    pub file_ids: Vec<String>,
+    pub metadata: PostMetadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PostMetadata {
+    pub files: Vec<FileInfo>,
+    pub embeds: Vec<PostEmbed>,
+    /// Keyed by image URL.
+    pub images: HashMap<String, PostImage>,
+    pub emojis: Vec<CustomEmoji>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FileInfo {
+    pub id: String,
+    pub name: String,
+    pub extension: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub width: u32,
+    pub height: u32,
+    pub has_preview_image: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PostEmbed {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PostImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CustomEmoji {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
