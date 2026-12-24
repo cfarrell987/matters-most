@@ -129,6 +129,28 @@ localhost still works while it is off the bridge network).
 
 Not yet run: the first-frame theme check under both OS schemes, and a throttled-link check of the 30 s idle timeout.
 
+## Plan 4a smoke results
+
+2026-12-24, release build at 37b0507, alice against the 11.4 test server (`CollapsedThreads: always_on`), driven with xdotool. Seeded threads:
+- in Off-Topic, a root with 30 replies, every fifth mentioning @alice;
+- in Image Test, a thread with images;
+- in Scroll Test, a late reply to a post about 250 back.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| Collapsed: replies hidden, root shows "N replies · participants" | PASS | The mention count shows on the summary and on the sidebar Threads entry |
+| Opening a thread clears the summary and Threads badges | PASS | Window focused; the server's `unread_replies` drops to 0 |
+| Reply from the pane; a live reply from admin appears in the pane and bumps the count | PASS | |
+| Reply arriving while unfocused is not marked read until focus returns | PASS | Server `unread_replies` was 1 while unfocused, 0 after focus |
+| Unfollow / Follow | PASS | The server's thread record goes away, then the thread is back in the inbox |
+| Inline: replies in the channel with "Replying to @author: …" | PASS | |
+| Inline under `always_on` uses full counts | PASS | Channels with unread replies turn bold; matches the server's `msg_count` |
+| Choice survives a restart | PASS | `~/.config/matters-most/settings.json`, keyed `server|user id`, holds no secrets |
+| Switching mode leaves the open channel read | PASS after fix 37b0507 | Before the fix, a reply seen in Collapsed left the open channel unread after switching to Inline |
+| Threads entry and toggle caption | PASS | The caption reads "This app only" because the server forces CRT |
+
+Not run: the account-scoped toggle under `default_on` (engine tests cover the preference write), and Collapsed mode on a server with CRT `disabled`.
+
 ## Baseline: official desktop app vs matters-most
 
 2026-12-24. matters-most at 5644f82 (release). Official Mattermost Desktop v6.3.2 (Electron 43), built from source and run isolated from the owner's own install: fake HOME and XDG folders, its own `--dataDir`, basic password store, autostart off (`~/dev/mm-baseline/run-baseline.sh`).
@@ -153,6 +175,21 @@ Notes:
 - **Image Test workloads differ.** The official app showed broken-image boxes for the three huge external test images (12000×9000 JPEG, 108 MP progressive JPEG, 10000×10000 PNG). Those are served from `127.0.0.1:8099` on the host, which the server container can't reach to fetch image metadata. matters-most fetched and decoded all three, so it did strictly more work in that scenario.
 - **The decode spike is missed by the sampler.** The 108 MP progressive decode briefly took matters-most to about 770 MB earlier (see Plan 3b smoke); the 1 s sampler didn't catch it.
 - **RSS summed over Electron's processes double-counts shared pages** (1.6–1.7 GB). PSS is the fair comparison.
+
+### Re-run after Plan 4a (threads)
+
+Release build 37b0507, in Collapsed mode, the same as the official app on this server. A new scenario was added: open the 34-reply thread in Off-Topic, scroll it up 40 wheel rounds and down 40, then close it.
+
+| Scenario | matters-most | Official app | Ratio |
+|----------|--------------|--------------|-------|
+| Startup: window shown / visually complete | 0.13 s / 0.17 s | 0.45 s / 3.33 s | 19.6× faster to complete |
+| Idle 2 min: PSS, CPU | 71.5 MB, 0.0 s | 514.1 MB, 0.6 s | 7.2× less memory |
+| Scroll Test (1,000 posts): PSS, CPU | 81.1 MB, 3.7 s | 574.0 MB (peak 1,017), 39.4 s | 7.1× less memory, 10.6× less CPU |
+| Image Test (80 images): PSS, CPU | 107.7 MB (peak 121.7), 2.4 s | 568.9 MB (peak 767), 15.2 s | 5.3× less memory, 6.3× less CPU |
+| Switch through 5 channels: PSS, CPU | 145.1 MB, 0.2 s | 650.7 MB, 1.4 s | 4.5× less memory |
+| Open, scroll and close a 34-reply thread: PSS, CPU | 147.5 MB, 0.1 s | 645.4 MB, 0.9 s | 4.4× less memory, 9× less CPU |
+
+Threads added about 2 MB at the end of the run: 145.1 MB before the thread scenario, 147.5 MB after. The other rows are within run-to-run noise of the earlier baseline.
 
 ## RSS baseline
 
