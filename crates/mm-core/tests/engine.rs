@@ -1486,8 +1486,8 @@ async fn select_team_loads_its_sidebar_and_refreshes_team_unreads() {
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
     let unread_path = "/api/v4/users/me/teams/unread";
-    // Only the initial load refreshes: the first `Hello` skips the resync.
-    wait_requests(&h.server, 1, |r| r.url.path() == unread_path).await;
+    // The initial load and the first `Hello` read them; nothing else since.
+    wait_requests(&h.server, 2, |r| r.url.path() == unread_path).await;
     let before = h
         .server
         .received_requests()
@@ -1527,7 +1527,7 @@ async fn mount_team_state(
 const MEMBERS_PATH: &str = "/api/v4/users/me/teams/t_acme/channels/members";
 
 #[tokio::test]
-async fn first_hello_refetches_members_not_team() {
+async fn first_hello_refreshes_unreads_not_categories() {
     let (send_hello, wait_hello) = gate();
     let h = Harness::new(vec![WsScript::Accept(vec![
         wait_hello,
@@ -1541,39 +1541,67 @@ async fn first_hello_refetches_members_not_team() {
     // Loaded, but the socket has not said `Hello` yet.
     let v = until_view(&mut rx, |v| logged_in(v) && !v.posts.is_empty()).await;
     assert_ne!(v.connection, ConnState::Connected);
-    assert_eq!(find_item(&v, "c_town").unwrap().mentions, 0);
-    // A mention lands in Town Square between the load and the `Hello`.
+    let town = find_item(&v, "c_town").unwrap();
+    assert!(!town.unread && town.mentions == 0, "{town:?}");
+    assert!(!find_item(&v, "c_aaa").unwrap().unread);
+    let zed = v.teams.iter().find(|t| t.id == "t_zed").unwrap();
+    assert!(!zed.unread && zed.mentions == 0, "{zed:?}");
+
+    // Between the load and the `Hello`: a mention in Town Square, a plain
+    // post in the unopened Aaa secret, and a mention in team Zed.
+    let mut chans = workspace_channels();
+    for c in chans.iter_mut().filter(|c| c.id != "c_off") {
+        c.total_msg_count = 1;
+        c.total_msg_count_root = 1;
+        c.last_post_at = 400;
+    }
     let mut town = member("c_town");
     town.mention_count = 1;
     town.mention_count_root = 1;
     mount_team_state(
         &h.server,
-        workspace_channels(),
+        chans,
         vec![town, member("c_aaa"), member("c_off")],
     )
     .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/users/me/teams/unread"))
+        .respond_with(ok_json(json!([{
+            "team_id": "t_zed",
+            "msg_count": 2,
+            "mention_count": 1,
+            "msg_count_root": 2,
+            "mention_count_root": 1,
+        }])))
+        .with_priority(5)
+        .mount(&h.server)
+        .await;
     send_hello.send(()).unwrap();
     let v = until_view(&mut rx, |v| {
         v.connection == ConnState::Connected
             && find_item(v, "c_town").is_some_and(|c| c.mentions == 1)
+            && find_item(v, "c_aaa").is_some_and(|c| c.unread)
+            && v.teams.iter().any(|t| t.id == "t_zed" && t.mentions == 1)
     })
     .await;
+    assert!(find_item(&v, "c_town").unwrap().unread);
+    assert!(v.teams.iter().find(|t| t.id == "t_zed").unwrap().unread);
     assert_eq!(
         v.teams.iter().find(|t| t.id == "t_acme").unwrap().mentions,
         1
     );
-    // The catch-up of posts since the load runs after the members.
+    // The catch-up of posts since the load runs after the counts.
     wait_requests(&h.server, 1, |r| {
         r.url.query_pairs().any(|(k, _)| k == "since")
     })
     .await;
     let reqs = h.server.received_requests().await.unwrap();
     let count = |path: &str| reqs.iter().filter(|r| r.url.path() == path).count();
-    // Members twice (load, `Hello`); the rest of the team sync only once.
+    // Load and `Hello` each read the counts; categories only the load.
+    assert_eq!(count("/api/v4/users/me/teams/t_acme/channels"), 2);
     assert_eq!(count(MEMBERS_PATH), 2);
-    assert_eq!(count("/api/v4/users/me/teams/t_acme/channels"), 1);
+    assert_eq!(count("/api/v4/users/me/teams/unread"), 2);
     assert_eq!(count(CATEGORIES_PATH), 1);
-    assert_eq!(count("/api/v4/users/me/teams/unread"), 1);
 }
 
 #[tokio::test]

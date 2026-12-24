@@ -149,6 +149,10 @@ fn to_rgba(color: png::ColorType, row: &[u8], out: &mut [u8]) -> Result<(), Stri
 fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Image, String> {
     let mut decoder = jpeg_decoder::Decoder::new(bytes);
     let Some(info) = decoder.read_info().ok().and_then(|()| decoder.info()) else {
+        // `image` may still read it; the ceiling holds on that path too.
+        if let Some((width, height, components, true)) = frame_header(bytes) {
+            check_progressive(width, height, components, limits)?;
+        }
         return full(bytes, max_w, max_h, limits);
     };
     let (width, height) = (u32::from(info.width), u32::from(info.height));
@@ -170,11 +174,7 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
     // its coefficients and output together pass the progressive ceiling.
     let samples = u64::from(width) * u64::from(height) * channels as u64;
     if info.coding_process == CodingProcess::DctProgressive && samples * 2 > limits.fallback_alloc {
-        if samples * 3 > limits.progressive_ceiling {
-            return Err(format!(
-                "{width}x{height} progressive JPEG exceeds the decode memory ceiling"
-            ));
-        }
+        check_progressive(width, height, channels as u64, limits)?;
         return full(bytes, max_w, max_h, limits);
     }
     let (out_w, out_h) = fit(width, height, max_w, max_h);
@@ -206,6 +206,23 @@ fn jpeg(bytes: &[u8], max_w: u32, max_h: u32, limits: DecodeLimits) -> Result<Im
     average.finish()
 }
 
+/// Refuses a progressive JPEG whose coefficients (2 bytes per sample) and
+/// output (1 byte per sample) together pass `limits.progressive_ceiling`.
+fn check_progressive(
+    width: u32,
+    height: u32,
+    channels: u64,
+    limits: DecodeLimits,
+) -> Result<(), String> {
+    let samples = u64::from(width) * u64::from(height) * channels;
+    if samples * 3 > limits.progressive_ceiling {
+        return Err(format!(
+            "{width}x{height} progressive JPEG exceeds the decode memory ceiling"
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes at the smallest DCT scale covering `out_w` x `out_h` on both
 /// sides (never smaller than it); returns the decoded size and its pixels.
 fn decode_scaled(
@@ -226,6 +243,46 @@ fn decode_scaled(
         (w, h) = decoder.scale(u16::MAX, u16::MAX)?;
     }
     Ok(((u32::from(w), u32::from(h)), decoder.decode()?))
+}
+
+/// The first frame header found by walking the markers: width, height,
+/// component count and whether it is progressive. `None` if there is none
+/// before the first scan or the data runs out.
+fn frame_header(bytes: &[u8]) -> Option<(u32, u32, u64, bool)> {
+    let mut i = 2;
+    loop {
+        if *bytes.get(i)? != 0xFF {
+            return None;
+        }
+        let marker = *bytes.get(i + 1)?;
+        i += 2;
+        match marker {
+            // Fill byte: the marker code follows.
+            0xFF => i -= 1,
+            // Standalone markers carry no length.
+            0x01 | 0xD0..=0xD8 => {}
+            // Start of scan or end of image before any frame header.
+            0xD9 | 0xDA => return None,
+            // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC).
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                // Length (2), precision (1), height (2), width (2), count (1).
+                let header = bytes.get(i..i + 8)?;
+                let height = u16::from_be_bytes([header[3], header[4]]);
+                let width = u16::from_be_bytes([header[5], header[6]]);
+                let progressive = matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE);
+                return Some((
+                    u32::from(width),
+                    u32::from(height),
+                    u64::from(header[7]),
+                    progressive,
+                ));
+            }
+            _ => {
+                let length = u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]);
+                i += usize::from(length.max(2));
+            }
+        }
+    }
 }
 
 /// CMYK (0 = no ink) to RGB, as `image` converted jpeg-decoder's output.
@@ -693,6 +750,29 @@ mod tests {
         let err = decode(&bytes, 800, 600).unwrap_err();
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(err.contains("ceiling"), "{err}");
+    }
+
+    #[test]
+    fn progressive_ceiling_applies_when_jpeg_decoder_rejects_header() {
+        // Quantization table index 4: jpeg-decoder refuses the frame header,
+        // so the file would go straight to the full decode.
+        let mut bytes = progressive_jpeg_claiming(15_000, 15_000);
+        for tq in [14, 17, 20] {
+            bytes[tq] = 4;
+        }
+        let mut decoder = jpeg_decoder::Decoder::new(&bytes[..]);
+        assert!(decoder.read_info().is_err());
+        let started = Instant::now();
+        let err = decode(&bytes, 800, 600).unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(err.contains("ceiling"), "{err}");
+        // A frame header within the ceiling is left to the full decode.
+        assert_eq!(frame_header(&bytes), Some((15_000, 15_000, 3, true)));
+        assert_eq!(
+            frame_header(&jpeg_claiming(10, 20)),
+            Some((10, 20, 1, false))
+        );
+        assert_eq!(frame_header(&[0xFF, 0xD8, 0xFF]), None);
     }
 
     #[test]

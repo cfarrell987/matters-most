@@ -27,15 +27,17 @@ umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-token=$(ADMIN_USER=$ADMIN_USER ADMIN_PASS=$ADMIN_PASS python3 -I -c \
+login=$(ADMIN_USER=$ADMIN_USER ADMIN_PASS=$ADMIN_PASS python3 -I -c \
   'import json,os;print(json.dumps({"login_id":os.environ["ADMIN_USER"],"password":os.environ["ADMIN_PASS"]}))' \
-  | curl -si -X POST "$API/users/login" --data @- \
-  | { grep -i '^token:' || true; } | tr -d '\r' | awk '{print $2}')
-[ -n "$token" ] || { echo "login failed" >&2; exit 1; }
+  | curl -sS -i -X POST "$API/users/login" --data @-) \
+  || { echo "login failed: could not reach $API" >&2; exit 1; }
+token=$(printf '%s\n' "$login" | { grep -i '^token:' || true; } | tr -d '\r' | awk '{print $2}')
+unset login
+[ -n "$token" ] || { echo "login failed: no token in the response" >&2; exit 1; }
 printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
 auth=(-H "@$tmp/auth")
 
-channel_id=$(curl -sf "${auth[@]}" "$API/teams/name/$TEAM/channels/name/$CHANNEL" | json_field id)
+channel_id=$(curl -sSf "${auth[@]}" "$API/teams/name/$TEAM/channels/name/$CHANNEL" | json_field id)
 
 python3 -I - "$COUNT" <<'PY' | while IFS= read -r body; do
 import json, sys
@@ -53,7 +55,7 @@ for i in range(1, n + 1):
 PY
   # `body` is a JSON string; wrap it with the channel id.
   payload=$(python3 -I -c 'import json,sys;print(json.dumps({"channel_id":sys.argv[1],"message":json.loads(sys.argv[2])}))' "$channel_id" "$body")
-  curl -sf -o /dev/null -X POST "${auth[@]}" "$API/posts" -d "$payload"
+  curl -sSf -o /dev/null -X POST "${auth[@]}" "$API/posts" -d "$payload"
 done
 echo "seeded $COUNT posts into $CHANNEL"
 
@@ -81,10 +83,10 @@ for i in range(1, k + 1):
 PY
 for i in $(seq 1 "$IMAGES"); do
   [ -s "$tmp/img$i.png" ] || { echo "PNG generation failed: img$i.png missing" >&2; exit 1; }
-  file_id=$(curl -sf "${auth[@]}" -X POST "$API/files" \
+  file_id=$(curl -sSf "${auth[@]}" -X POST "$API/files" \
     --form-string "channel_id=$channel_id" -F "files=@$tmp/img$i.png" \
     | python3 -I -c 'import sys,json;print(json.load(sys.stdin)["file_infos"][0]["id"])')
   payload=$(python3 -I -c 'import json,sys;print(json.dumps({"channel_id":sys.argv[1],"message":"Image post "+sys.argv[3],"file_ids":[sys.argv[2]]}))' "$channel_id" "$file_id" "$i")
-  curl -sf -o /dev/null -X POST "${auth[@]}" "$API/posts" -d "$payload"
+  curl -sSf -o /dev/null -X POST "${auth[@]}" "$API/posts" -d "$payload"
 done
 echo "seeded $IMAGES image posts into $CHANNEL"

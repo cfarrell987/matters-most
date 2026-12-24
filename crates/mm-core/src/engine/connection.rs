@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use mm_api::{ApiError, Client, WsConnection, WsEvent, websocket_url};
+use mm_api::{ApiError, Channel, ChannelMember, Client, WsConnection, WsEvent, websocket_url};
 use tokio::time::Instant;
 
 use super::effects::now_ms;
@@ -148,7 +148,7 @@ impl Engine {
         }
     }
 
-    /// Resyncs the sidebar state (only the current team's counts if `fresh`)
+    /// Resyncs the sidebar state (if `fresh`, only what counts unreads)
     /// and catches up posts from `catch_up_since`, if set. Clears the mark on
     /// success; on failure keeps it and schedules a (full) retry with the
     /// backoff.
@@ -174,18 +174,19 @@ impl Engine {
     /// Refetches every loaded team's channels, members and categories, and
     /// the team unreads: their counters include anything missed while
     /// disconnected. When `fresh` (the first `Hello` after the initial load,
-    /// however long the socket took) the rest is that recent, so only the
-    /// current team's members are refetched: one request for the unread and
-    /// mention counts of anything posted between the load and the `Hello`.
-    /// Then fetches posts created since `since` (when non-zero) for every
-    /// channel with loaded posts; those are already counted.
+    /// however long the socket took) only the current team's channels and
+    /// members and the team unreads are refetched: the counts and recency of
+    /// anything posted between the load and the `Hello`. Its categories (and
+    /// other teams' channels) were loaded moments ago. Then fetches posts
+    /// created since `since` (when non-zero) for every channel with loaded
+    /// posts; those are already counted.
     async fn catch_up(&mut self, client: &Client, since: i64, fresh: bool) -> Result<(), ApiError> {
         let had_open = self.store.open_channel.is_some();
         if fresh {
             if let Some(team) = self.store.current_team.clone() {
-                for member in client.my_channel_members(&team).await? {
-                    self.store.members.insert(member.channel_id.clone(), member);
-                }
+                let channels = client.my_channels(&team).await?;
+                let members = client.my_channel_members(&team).await?;
+                self.apply_team_state(&team, channels, members);
             }
         } else {
             let mut teams: Vec<String> = self.store.team_channels.keys().cloned().collect();
@@ -193,9 +194,9 @@ impl Engine {
             for team in teams {
                 self.sync_team(client, &team).await?;
             }
-            self.unreads_throttle.note((), Instant::now());
-            self.fetch_team_unreads(client).await?;
         }
+        self.unreads_throttle.note((), Instant::now());
+        self.fetch_team_unreads(client).await?;
         if since > 0 {
             let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
             channels.extend(self.store.channel_posts.keys().cloned());
@@ -241,19 +242,30 @@ impl Engine {
         let channels = client.my_channels(team_id).await?;
         let members = client.my_channel_members(team_id).await?;
         let categories = client.sidebar_categories(&me, team_id).await?;
+        self.store
+            .categories
+            .insert(team_id.to_string(), categories);
+        self.apply_team_state(team_id, channels, members);
+        Ok(())
+    }
+
+    /// Replaces a team's channels and my memberships in the store. Clears
+    /// `open_channel` if it was dropped.
+    fn apply_team_state(
+        &mut self,
+        team_id: &str,
+        channels: Vec<Channel>,
+        members: Vec<ChannelMember>,
+    ) {
         self.store.set_channels(team_id, channels);
         for member in members {
             self.store.members.insert(member.channel_id.clone(), member);
         }
-        self.store
-            .categories
-            .insert(team_id.to_string(), categories);
         if let Some(open) = &self.store.open_channel
             && !self.store.channels.contains_key(open)
         {
             self.store.open_channel = None;
         }
         self.emit();
-        Ok(())
     }
 }

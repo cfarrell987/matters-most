@@ -461,7 +461,10 @@ mod tests {
         media
             .cache
             .wanted(&[panics.clone(), dropped.clone()], now());
-        media.spawn_load(panics.clone(), async { panic!("fetch blew up") });
+        // Unwinds without the panic hook, so the test output stays clean.
+        media.spawn_load(panics.clone(), async {
+            std::panic::resume_unwind(Box::new("fetch blew up"))
+        });
         // A task dropped before it finishes, as on runtime shutdown.
         let stuck = media.spawn_load(dropped.clone(), std::future::pending());
         stuck.abort();
@@ -503,18 +506,37 @@ mod tests {
         // Signed out while queued behind an earlier decode: given up once
         // the permit comes, without decoding.
         generation.store(0, Ordering::SeqCst);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counted = {
+            let checks = Arc::clone(&checks);
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                current()
+            }
+        };
         let held = Arc::clone(&decodes).acquire_owned().await.unwrap();
+        let (fetched_tx, fetched) = tokio::sync::oneshot::channel();
         let task = tokio::spawn({
-            let (fetches, decodes, current) = (Arc::clone(&fetches), Arc::clone(&decodes), current);
+            let (fetches, decodes) = (Arc::clone(&fetches), Arc::clone(&decodes));
             let decode = decode(&decoded);
-            async move { fetch_then_decode(&fetches, &decodes, current, async { Ok(()) }, decode).await }
+            let fetch = async move {
+                fetched_tx.send(()).unwrap();
+                Ok(())
+            };
+            async move { fetch_then_decode(&fetches, &decodes, counted, fetch, decode).await }
         });
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        // On this single-threaded runtime the task runs on from the fetch
+        // through the first check until it waits for the decode permit,
+        // before this test task resumes.
+        fetched.await.unwrap();
+        assert_eq!(checks.load(Ordering::SeqCst), 1, "first check passed");
+        assert_eq!(decodes.available_permits(), 0);
+        assert!(!task.is_finished(), "parked on the decode permit");
         generation.fetch_add(1, Ordering::SeqCst);
         drop(held);
         assert!(task.await.unwrap().is_err());
+        // Given up by the second check, once the permit came.
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
         assert_eq!(decoded.load(Ordering::SeqCst), 0);
         assert_eq!(decodes.available_permits(), MAX_DECODES);
     }

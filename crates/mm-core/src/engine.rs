@@ -211,8 +211,8 @@ struct Engine {
     /// Kept (and only ever lowered) until a catch-up succeeds, because REST
     /// results seen in the meantime move `Store::newest_seen_at` past the gap.
     catch_up_since: Option<i64>,
-    /// Set when the initial load finishes; the first `Hello` after it takes
-    /// it and refreshes only the counts.
+    /// Set when the initial load opens the socket; the first `Hello` after
+    /// it takes it and refreshes only what counts unreads.
     fresh_load: bool,
     last_view: Option<ViewModel>,
     /// Server to prefill on the login form; kept across sign-outs.
