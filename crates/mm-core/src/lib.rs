@@ -1,5 +1,6 @@
 mod engine;
 mod events;
+pub mod markdown;
 mod session;
 mod sidebar;
 mod store;
