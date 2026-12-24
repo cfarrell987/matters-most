@@ -348,3 +348,188 @@ async fn live_preferences_and_status_parse() {
     assert_eq!(statuses[0].user_id, me.id);
     assert!(!statuses[0].status.is_empty());
 }
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend((data.len() as u32).to_be_bytes());
+    let mut body = kind.to_vec();
+    body.extend(data);
+    out.extend(&body);
+    out.extend(crc32(&body).to_be_bytes());
+}
+
+/// A valid 64x48 grey PNG (uncompressed deflate), big enough for the server
+/// to render a preview.
+fn png_64x48() -> Vec<u8> {
+    let (w, h) = (64u32, 48u32);
+    let mut raw = Vec::new();
+    for _ in 0..h {
+        raw.push(0); // filter: none
+        raw.extend(std::iter::repeat_n(0x80, w as usize));
+    }
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(60_000).peekable();
+    while let Some(chunk) = chunks.next() {
+        z.push(u8::from(chunks.peek().is_none()));
+        z.extend((chunk.len() as u16).to_le_bytes());
+        z.extend((!(chunk.len() as u16)).to_le_bytes());
+        z.extend(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend(((b << 16) | a).to_be_bytes());
+    let mut ihdr = Vec::new();
+    ihdr.extend(w.to_be_bytes());
+    ihdr.extend(h.to_be_bytes());
+    ihdr.extend([8, 0, 0, 0, 0]); // 8-bit greyscale
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &z);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn png_part(name: &str) -> reqwest::multipart::Part {
+    reqwest::multipart::Part::bytes(png_64x48())
+        .file_name(name.to_string())
+        .mime_str("image/png")
+        .unwrap()
+}
+
+/// Uploads the PNG to `channel_id`; returns the new file id.
+async fn upload_png(url: &str, token: &str, channel_id: &str) -> String {
+    let form = reqwest::multipart::Form::new()
+        .text("channel_id", channel_id.to_string())
+        .part("files", png_part("mmtest.png"));
+    let body: serde_json::Value = reqwest::Client::new()
+        .post(format!("{url}/api/v4/files"))
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["file_infos"][0]["id"].as_str().unwrap().to_string()
+}
+
+async fn delete(url: &str, token: &str, path: &str) {
+    let _ = reqwest::Client::new()
+        .delete(format!("{url}/api/v4/{path}"))
+        .bearer_auth(token)
+        .send()
+        .await;
+}
+
+async fn town_square_id(client: &Client) -> String {
+    let team = test_team(client).await;
+    client
+        .my_channels(&team.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "town-square")
+        .expect("town-square")
+        .id
+}
+
+/// A `posted` event for a post with an uploaded image carries the file's
+/// dimensions, so the client can size the placeholder without a reload.
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn ws_posted_carries_file_metadata() {
+    let Some(url) = live_url() else { return };
+    let client = admin_client(&url).await;
+    let token = client.token().unwrap().to_string();
+    let channel = town_square_id(&client).await;
+    let file_id = upload_png(&url, &token, &channel).await;
+
+    let mut ws = client.websocket().await.unwrap();
+    let created = raw_post(
+        &url,
+        &token,
+        "posts",
+        serde_json::json!({"channel_id": channel, "message": "mmtest file", "file_ids": [file_id]}),
+    )
+    .await;
+    let post_id = created["id"].as_str().unwrap().to_string();
+    let seen = try_wait_for(&mut ws, 5, |e| match e {
+        WsEvent::Posted { post, .. } if post.id == post_id => Some(post),
+        _ => None,
+    })
+    .await;
+    // Clean up before asserting so a failure leaves the channel clean.
+    delete(&url, &token, &format!("posts/{post_id}")).await;
+    let post = seen.expect("no Posted event within 5s");
+    let file = post.metadata.files.first().expect("metadata.files[0]");
+    assert!(file.width > 0 && file.height > 0, "{file:?}");
+}
+
+/// Both media endpoints answer with image bytes. Magic bytes are checked
+/// instead of decoding: `mm-api` does not depend on `mm-core`.
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn file_preview_and_emoji_image_fetch() {
+    let Some(url) = live_url() else { return };
+    let client = admin_client(&url).await;
+    let token = client.token().unwrap().to_string();
+    let me = client.me().await.unwrap();
+    let channel = town_square_id(&client).await;
+    let file_id = upload_png(&url, &token, &channel).await;
+
+    let name = format!("mmtest_{}", now_ms());
+    let form = reqwest::multipart::Form::new()
+        .text(
+            "emoji",
+            serde_json::json!({"name": name, "creator_id": me.id}).to_string(),
+        )
+        .part("image", png_part("emoji.png"));
+    let created = reqwest::Client::new()
+        .post(format!("{url}/api/v4/emoji"))
+        .bearer_auth(&token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let created: serde_json::Value = created.error_for_status().unwrap().json().await.unwrap();
+    let emoji_id = created["id"].as_str().unwrap().to_string();
+
+    let preview = client.file_preview(&file_id).await;
+    let emoji = client.emoji_image(&emoji_id).await;
+    // Delete the emoji before asserting, so a failure leaves none behind.
+    delete(&url, &token, &format!("emoji/{emoji_id}")).await;
+
+    let is_image = |b: &[u8]| b.starts_with(b"\x89PNG") || b.starts_with(&[0xFF, 0xD8]);
+    let preview = preview.unwrap();
+    let emoji = emoji.unwrap();
+    assert!(
+        is_image(&preview),
+        "preview starts {:02x?}",
+        &preview[..4.min(preview.len())]
+    );
+    assert!(
+        is_image(&emoji),
+        "emoji starts {:02x?}",
+        &emoji[..4.min(emoji.len())]
+    );
+}

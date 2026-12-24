@@ -4,9 +4,9 @@
 use chrono::{DateTime, Local, TimeZone};
 use iced::font::{Style as FontStyle, Weight};
 use iced::widget::{
-    Space, button, column, container, row, rule, scrollable, sensor, text, text_input,
+    Space, button, column, container, row, rule, scrollable, sensor, stack, text, text_input,
 };
-use iced::{Center, Color, Element, Fill, Font, Length, Theme};
+use iced::{Center, Color, Element, Fill, Font, Length, Right, Theme, Top};
 use mm_api::ChannelType;
 use mm_core::markdown::Block;
 use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamItem, ViewModel};
@@ -60,6 +60,18 @@ pub fn initials(name: &str) -> String {
 /// near the top.
 pub fn near_top(relative_y: f32) -> bool {
     relative_y >= 1.0 - TOP_THRESHOLD
+}
+
+/// Longest sidebar label, in characters.
+const LABEL_MAX_CHARS: usize = 28;
+
+/// Cuts `label` to `max_chars` characters (never inside one) and appends
+/// `…` when something was cut.
+pub fn truncate_label(label: &str, max_chars: usize) -> String {
+    match label.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &label[..end]),
+        None => label.to_string(),
+    }
 }
 
 /// Text of a mention pill; `None` when there is nothing to show.
@@ -176,18 +188,22 @@ pub fn view<'a>(
 
 fn team_button<'a>(vm: &'a ViewModel, team: &'a TeamItem) -> Element<'a, Message> {
     let current = vm.current_team.as_deref() == Some(team.id.as_str());
-    let mut content = row![
-        text(initials(&team.display_name))
-            .align_x(Center)
-            .width(Fill)
-    ]
-    .align_y(Center)
-    .spacing(2);
-    if let Some(label) = mention_pill_text(team.mentions) {
-        content = content.push(pill(label));
-    } else if team.unread {
-        content = content.push(text("●").size(8));
-    }
+    let initials = text(initials(&team.display_name))
+        .align_x(Center)
+        .width(Fill);
+    // The badge sits in the top-right corner, outside the initials.
+    let badge: Option<Element<'a, Message>> = match mention_pill_text(team.mentions) {
+        Some(label) => Some(pill(label)),
+        None => team.unread.then(|| text("●").size(8).into()),
+    };
+    let content: Element<'a, Message> = match badge {
+        Some(badge) => stack![
+            container(initials).padding([0, 8]),
+            container(badge).width(Fill).align_x(Right).align_y(Top)
+        ]
+        .into(),
+        None => initials.into(),
+    };
     button(content)
         .width(Fill)
         .style(if current {
@@ -216,7 +232,7 @@ fn channel_row<'a>(vm: &'a ViewModel, channel: &'a ChannelItem) -> Element<'a, M
             .width(Length::Fixed(14.0))
             .into()
     };
-    let mut label = text(&channel.label);
+    let mut label = text(truncate_label(&channel.label, LABEL_MAX_CHARS));
     if row_bold(channel.unread, channel.muted) {
         label = label.font(bold());
     }
@@ -428,6 +444,21 @@ mod tests {
         assert_eq!(format_time(millis, &utc), "13:05");
         assert_eq!(format_time(millis, &plus_two), "15:05");
         assert_eq!(format_time(millis, &minus_five_thirty), "07:35");
+    }
+
+    #[test]
+    fn truncate_label_rules() {
+        assert_eq!(truncate_label("general", 28), "general");
+        let exact = "a".repeat(28);
+        assert_eq!(truncate_label(&exact, 28), exact);
+        let long = "b".repeat(29);
+        assert_eq!(truncate_label(&long, 28), format!("{}…", "b".repeat(28)));
+        // Multibyte characters are cut on a char boundary.
+        let wide = "日本語".repeat(10);
+        let cut = truncate_label(&wide, 28);
+        assert_eq!(cut.chars().count(), 29);
+        assert!(cut.ends_with('…'));
+        assert_eq!(truncate_label("日本語", 3), "日本語");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! revoked-token probe, and catching up on posts missed while disconnected.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use mm_api::{ApiError, Client, WsConnection, WsEvent, websocket_url};
 use tokio::time::Instant;
@@ -10,6 +11,9 @@ use super::effects::now_ms;
 use super::{Engine, TimerKind};
 use crate::events::{Effect, apply_event};
 use crate::view::ConnState;
+
+/// A first `Hello` this soon after the initial load skips the resync.
+const FRESH_LOAD: Duration = Duration::from_secs(5);
 
 impl Engine {
     pub(super) async fn connect_ws(&mut self) {
@@ -44,6 +48,7 @@ impl Engine {
     fn connection_lost(&mut self) {
         self.ws = None;
         self.presence_at = None;
+        self.loaded_at = None;
         let seen = self.store.newest_seen_at;
         self.catch_up_since = Some(self.catch_up_since.map_or(seen, |since| since.min(seen)));
         // The next `Hello` catches up; a pending retry is moot.
@@ -120,7 +125,12 @@ impl Engine {
         self.error = None;
         self.presence_at = Some(Instant::now() + self.config.presence_interval);
         self.set_conn(ConnState::Connected);
-        let caught_up = self.run_catch_up(client).await;
+        // A load that finished moments ago already holds fresh state.
+        let fresh = self
+            .loaded_at
+            .take()
+            .is_some_and(|at| at.elapsed() < FRESH_LOAD);
+        let caught_up = self.run_catch_up(client, fresh).await;
         if self.store.crt_server.is_empty() {
             // Failed at startup; retried on every `Hello` until it works.
             if let Some(config) = self.optional(client.client_config().await)? {
@@ -138,17 +148,17 @@ impl Engine {
         if self.ws.is_none() || self.conn != ConnState::Connected {
             return;
         }
-        if let Err(error) = self.run_catch_up(&client).await {
+        if let Err(error) = self.run_catch_up(&client, false).await {
             self.rest_failed(error);
         }
     }
 
-    /// Resyncs the sidebar state and catches up posts from `catch_up_since`,
+    /// Resyncs the sidebar state (unless `fresh`) and catches up posts from `catch_up_since`,
     /// if set. Clears the mark on success; on failure keeps it and schedules
     /// a retry with the backoff.
-    async fn run_catch_up(&mut self, client: &Client) -> Result<(), ApiError> {
+    async fn run_catch_up(&mut self, client: &Client, fresh: bool) -> Result<(), ApiError> {
         let since = self.catch_up_since.unwrap_or(0);
-        match self.catch_up(client, since).await {
+        match self.catch_up(client, since, fresh).await {
             Ok(()) => {
                 self.catch_up_since = None;
                 self.catch_up_attempt = 0;
@@ -169,15 +179,18 @@ impl Engine {
     /// the team unreads: their counters include anything missed while
     /// disconnected. Then fetches posts created since `since` (when non-zero)
     /// for every channel with loaded posts; those are already counted.
-    async fn catch_up(&mut self, client: &Client, since: i64) -> Result<(), ApiError> {
+    async fn catch_up(&mut self, client: &Client, since: i64, fresh: bool) -> Result<(), ApiError> {
         let had_open = self.store.open_channel.is_some();
-        let mut teams: Vec<String> = self.store.team_channels.keys().cloned().collect();
-        teams.sort();
-        for team in teams {
-            self.sync_team(client, &team).await?;
+        // Right after the initial load the sidebar state is current already.
+        if !fresh {
+            let mut teams: Vec<String> = self.store.team_channels.keys().cloned().collect();
+            teams.sort();
+            for team in teams {
+                self.sync_team(client, &team).await?;
+            }
+            self.unreads_throttle.note((), Instant::now());
+            self.fetch_team_unreads(client).await?;
         }
-        self.unreads_throttle.note((), Instant::now());
-        self.fetch_team_unreads(client).await?;
         if since > 0 {
             let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
             channels.extend(self.store.channel_posts.keys().cloned());

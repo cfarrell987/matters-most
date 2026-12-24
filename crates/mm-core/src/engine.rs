@@ -211,6 +211,8 @@ struct Engine {
     /// Kept (and only ever lowered) until a catch-up succeeds, because REST
     /// results seen in the meantime move `Store::newest_seen_at` past the gap.
     catch_up_since: Option<i64>,
+    /// When the initial load finished; the first `Hello` takes it.
+    loaded_at: Option<Instant>,
     last_view: Option<ViewModel>,
     /// Server to prefill on the login form; kept across sign-outs.
     last_server: Option<String>,
@@ -284,6 +286,7 @@ impl Engine {
             reconnect_attempt: 0,
             catch_up_attempt: 0,
             catch_up_since: None,
+            loaded_at: None,
             last_view: None,
             last_server: None,
             hello_seen: false,
@@ -588,6 +591,7 @@ impl Engine {
         let users = self.fetch_missing_users(&client).await;
         self.optional(users)?;
         self.emit();
+        self.loaded_at = Some(Instant::now());
         if self.ws.is_none() && self.timer.is_none() {
             // Posts between the load and the first `Hello` would be missed.
             let seen = self.store.newest_seen_at;

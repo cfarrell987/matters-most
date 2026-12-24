@@ -1486,8 +1486,8 @@ async fn select_team_loads_its_sidebar_and_refreshes_team_unreads() {
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
     let unread_path = "/api/v4/users/me/teams/unread";
-    // The initial load and the first `Hello` each refresh once.
-    wait_requests(&h.server, 2, |r| r.url.path() == unread_path).await;
+    // Only the initial load refreshes: the first `Hello` skips the resync.
+    wait_requests(&h.server, 1, |r| r.url.path() == unread_path).await;
     let before = h
         .server
         .received_requests()
@@ -1527,6 +1527,23 @@ async fn mount_team_state(
 const MEMBERS_PATH: &str = "/api/v4/users/me/teams/t_acme/channels/members";
 
 #[tokio::test]
+async fn first_hello_after_fresh_load_skips_resync() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    // `loaded` needs `Connected`, which only the first `Hello` sets.
+    until_view(&mut rx, loaded).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reqs = h.server.received_requests().await.unwrap();
+    let count = |path: &str| reqs.iter().filter(|r| r.url.path() == path).count();
+    // The initial load read them; the `Hello` right after did not again.
+    assert_eq!(count(MEMBERS_PATH), 1);
+    assert_eq!(count(CATEGORIES_PATH), 1);
+}
+
+#[tokio::test]
 async fn reconnect_resyncs_unreads_of_unopened_channels() {
     let (close_first, wait_close) = gate();
     let h = Harness::new(vec![
@@ -1540,8 +1557,8 @@ async fn reconnect_resyncs_unreads_of_unopened_channels() {
     tx.send(h.login()).unwrap();
     let v = until_view(&mut rx, loaded).await;
     assert!(!find_item(&v, "c_town").unwrap().unread);
-    // The initial load and the first `Hello` each read the members.
-    wait_requests(&h.server, 2, |r| r.url.path() == MEMBERS_PATH).await;
+    // Only the initial load reads the members; the first `Hello` skips it.
+    wait_requests(&h.server, 1, |r| r.url.path() == MEMBERS_PATH).await;
     wait_requests(&h.server, 1, view_of("c_off")).await;
 
     // While the socket is down, messages land in Town Square (one mentions
@@ -1580,7 +1597,7 @@ async fn reconnect_resyncs_unreads_of_unopened_channels() {
     .await;
     assert_eq!(v.open_channel.as_deref(), Some("c_off"));
     wait_requests(&h.server, 2, view_of("c_off")).await;
-    wait_requests(&h.server, 3, |r| r.url.path() == CATEGORIES_PATH).await;
+    wait_requests(&h.server, 2, |r| r.url.path() == CATEGORIES_PATH).await;
 }
 
 #[tokio::test]
@@ -1785,8 +1802,8 @@ async fn toggle_category_saves_onto_a_fresh_copy() {
     let (tx, mut rx) = h.start();
     tx.send(h.login()).unwrap();
     until_view(&mut rx, loaded).await;
-    // The initial load and the first `Hello` have read the categories.
-    wait_requests(&h.server, 2, |r| r.url.path() == CATEGORIES_PATH).await;
+    // The initial load has read the categories.
+    wait_requests(&h.server, 1, |r| r.url.path() == CATEGORIES_PATH).await;
     // Meanwhile another client moved Aaa secret to the top.
     let mut fresh = workspace_categories(&[]);
     fresh.categories[0].channel_ids = vec!["c_aaa".into(), "c_off".into(), "c_town".into()];
