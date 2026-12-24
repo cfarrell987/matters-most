@@ -13,7 +13,7 @@ use mm_core::{ChannelItem, ConnState, PostItem, Presence, SidebarSection, TeamIt
 
 use crate::app::Message;
 use crate::rich_view::{ImageHandles, post_body};
-use crate::virtual_list::{Measured, Slot, plan_ranges};
+use crate::virtual_list::{Measured, Slot, anticipate_for, plan_ranges};
 
 const TEAM_COLUMN_WIDTH: f32 = 56.0;
 const SIDEBAR_WIDTH: f32 = 240.0;
@@ -302,7 +302,10 @@ fn centre<'a>(
                 let post = &vm.posts[i];
                 sensor(post_row(post, vm, images, theme))
                     .key(post.id.clone())
-                    .anticipate(ANTICIPATE)
+                    .anticipate(anticipate_for(
+                        ANTICIPATE,
+                        measured.heights.get(&post.id).copied(),
+                    ))
                     .on_show({
                         let id = post.id.clone();
                         move |size| Message::PostShown(id.clone(), size)
@@ -321,7 +324,7 @@ fn centre<'a>(
                 // Keyed apart from post sensors so no state carries over.
                 sensor(Space::new().width(Fill).height(Length::Fixed(height)))
                     .key((covered[0].clone(), ()))
-                    .anticipate(SPACER_ANTICIPATE)
+                    .anticipate(anticipate_for(SPACER_ANTICIPATE, Some(height)))
                     .on_show(move |_| Message::SpacerShown(covered.clone()))
                     .into()
             }

@@ -6,17 +6,22 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-/// Posts at least this tall always render in full. The sensor measures the
-/// distance of a widget's corners to the viewport, so one taller than the
-/// viewport plus both look-ahead margins could report "hidden" while it
-/// still spans the screen.
-pub const ALWAYS_FULL_HEIGHT: f32 = 2400.0;
-
 /// The sensor-reported state the list is planned from.
 #[derive(Clone, Copy)]
 pub struct Measured<'a> {
     pub visible: &'a HashSet<String>,
     pub heights: &'a HashMap<String, f32>,
+}
+
+/// How close (px) a sensor's widget must be to the viewport to count as shown.
+///
+/// The sensor only measures the distance of the widget's two corners to the
+/// viewport. A widget spanning the viewport has its nearer corner within its
+/// own height of it, so an anticipate distance of at least the height means
+/// such a widget is never reported hidden or missed. `height` is the last
+/// measured height, if any.
+pub fn anticipate_for(base: f32, height: Option<f32>) -> f32 {
+    base.max(height.unwrap_or(0.0))
 }
 
 /// A collapsed run is cut once it would exceed this height, so a spacer that
@@ -56,7 +61,7 @@ pub fn plan_ranges(
     let mut run: Option<(usize, f32)> = None;
     for (i, id) in ids.iter().enumerate() {
         let collapsed = match heights.get(*id) {
-            Some(h) if !visible.contains(*id) && *h < ALWAYS_FULL_HEIGHT => Some(*h),
+            Some(h) if !visible.contains(*id) => Some(*h),
             _ => None,
         };
         match collapsed {
@@ -164,9 +169,17 @@ mod tests {
     }
 
     #[test]
-    fn very_tall_posts_stay_full() {
+    fn anticipate_is_at_least_the_widget_height() {
+        assert_eq!(anticipate_for(600.0, None), 600.0);
+        assert_eq!(anticipate_for(600.0, Some(50.0)), 600.0);
+        assert_eq!(anticipate_for(100.0, Some(2399.0)), 2399.0);
+        assert_eq!(anticipate_for(600.0, Some(5000.0)), 5000.0);
+    }
+
+    #[test]
+    fn very_tall_posts_collapse_when_hidden() {
         let names = ids(1);
-        let slots = plan(&names, &[], &[0], ALWAYS_FULL_HEIGHT);
-        assert_eq!(slots, [Slot::Post(0)]);
+        let slots = plan(&names, &[], &[0], 5000.0);
+        assert_eq!(slots, [Slot::Spacer(5000.0)]);
     }
 }
