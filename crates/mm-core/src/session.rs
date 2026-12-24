@@ -1,11 +1,22 @@
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedSession {
     pub server: String,
     pub token: String,
+}
+
+/// Hand-written so the token never shows up in `Debug` output.
+impl fmt::Debug for SavedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SavedSession")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 pub trait TokenStore: Send + Sync + 'static {
@@ -70,6 +81,13 @@ mod tests {
             server: "https://mm.example.com".into(),
             token: "tok".into(),
         }
+    }
+
+    #[test]
+    fn debug_redacts_token() {
+        let s = format!("{:?}", sample());
+        assert!(!s.contains("tok\""), "{s}");
+        assert!(s.contains("https://mm.example.com"), "{s}");
     }
 
     #[test]

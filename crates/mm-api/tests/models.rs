@@ -37,3 +37,20 @@ fn user_ignores_unknown_fields() {
     assert_eq!(u.username, "alice");
     assert_eq!(u.nickname, "");
 }
+
+#[test]
+fn unknown_channel_type_does_not_fail_the_list() {
+    let v: Vec<Channel> = serde_json::from_str(
+        r#"[{"id": "c1", "type": "O"}, {"id": "c2", "type": "X"}, {"id": "c3", "type": "P"}]"#,
+    )
+    .unwrap();
+    let kinds: Vec<ChannelType> = v.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ChannelType::Open,
+            ChannelType::Unknown,
+            ChannelType::Private
+        ]
+    );
+}

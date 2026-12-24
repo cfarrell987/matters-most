@@ -2,6 +2,7 @@
 //! and WebSocket work, and publishes `ViewModel` snapshots.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ const EXPIRED_NOTICE: &str = "Session expired, please sign in again";
 const WRONG_PASSWORD_NOTICE: &str = "Wrong username or password";
 const UNREACHABLE: &str = "Can't reach server";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Intent {
     Login {
         server: String,
@@ -34,6 +35,35 @@ pub enum Intent {
         text: String,
     },
     Logout,
+}
+
+/// Hand-written so the password and MFA code never show up in `Debug` output.
+impl fmt::Debug for Intent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Intent::Login {
+                server,
+                login_id,
+                password: _,
+                mfa,
+            } => f
+                .debug_struct("Login")
+                .field("server", server)
+                .field("login_id", login_id)
+                .field("password", &"<redacted>")
+                .field("mfa", &mfa.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Intent::SelectTeam(id) => f.debug_tuple("SelectTeam").field(id).finish(),
+            Intent::OpenChannel(id) => f.debug_tuple("OpenChannel").field(id).finish(),
+            Intent::LoadOlder => f.write_str("LoadOlder"),
+            Intent::Send { channel_id, text } => f
+                .debug_struct("Send")
+                .field("channel_id", channel_id)
+                .field("text", text)
+                .finish(),
+            Intent::Logout => f.write_str("Logout"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -489,7 +519,14 @@ impl Engine {
                     .get(*id)
                     .is_some_and(|c| c.kind == ChannelType::Open)
             })
-            .or_else(|| ids.first())
+            .or_else(|| {
+                ids.iter().find(|id| {
+                    self.store
+                        .channels
+                        .get(*id)
+                        .is_some_and(|c| c.kind != ChannelType::Unknown)
+                })
+            })
             .cloned();
         if let Some(channel_id) = first {
             self.show_channel(client, channel_id).await?;
@@ -766,6 +803,23 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_debug_redacts_password_and_mfa() {
+        let s = format!(
+            "{:?}",
+            Intent::Login {
+                server: "https://mm.example.com".into(),
+                login_id: "alice".into(),
+                password: "hunter2".into(),
+                mfa: Some("123456".into()),
+            }
+        );
+        assert!(!s.contains("hunter2") && !s.contains("123456"), "{s}");
+        assert!(s.contains("alice") && s.contains("mm.example.com"), "{s}");
+        let s = format!("{:?}", Intent::OpenChannel("c1".into()));
+        assert_eq!(s, r#"OpenChannel("c1")"#);
+    }
 
     #[test]
     fn backoff_doubles_up_to_max() {

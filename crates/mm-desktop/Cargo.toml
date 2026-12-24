@@ -10,3 +10,4 @@ mm-core.workspace = true
 iced.workspace = true
 tokio.workspace = true
 chrono.workspace = true
+tracing-subscriber.workspace = true

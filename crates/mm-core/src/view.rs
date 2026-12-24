@@ -79,6 +79,7 @@ pub fn build_view(
         .map(|ids| {
             ids.iter()
                 .filter_map(|id| store.channels.get(id))
+                .filter(|c| c.kind != ChannelType::Unknown)
                 .map(|c| ChannelItem {
                     id: c.id.clone(),
                     label: store.channel_label(c),
@@ -180,5 +181,30 @@ mod tests {
         assert!(!view.posts[0].is_system);
         assert_eq!(view.posts[1].author, "…");
         assert!(view.posts[1].is_system);
+    }
+
+    #[test]
+    fn unknown_channels_are_not_listed() {
+        let mut store = Store {
+            current_team: Some("t1".into()),
+            ..Default::default()
+        };
+        let channel = |id: &str, kind| Channel {
+            id: id.into(),
+            team_id: "t1".into(),
+            display_name: id.into(),
+            kind,
+            ..Default::default()
+        };
+        store.set_channels(
+            "t1",
+            vec![
+                channel("a", ChannelType::Open),
+                channel("weird", ChannelType::Unknown),
+            ],
+        );
+        let view = build_view(&store, &SessionState::Starting, &ConnState::Offline, None);
+        let ids: Vec<&str> = view.channels.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a"]);
     }
 }

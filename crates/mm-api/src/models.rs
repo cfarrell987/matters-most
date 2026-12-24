@@ -34,6 +34,9 @@ pub enum ChannelType {
     Direct,
     #[serde(rename = "G")]
     Group,
+    /// A type this client does not know; such channels are not shown.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
