@@ -3,14 +3,15 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mm_api::{Channel, ChannelType, Post, PostList, Team, User};
+use mm_api::{Channel, ChannelType, Post, PostList, Team, User, WsConfig};
 use mm_core::{
     Backoff, ConnState, EngineConfig, Intent, MemoryStore, Output, SavedSession, SessionState,
     TokenStore, ViewModel, spawn,
 };
 use serde_json::json;
-use support::{WsScript, spawn_ws_server_seq};
+use support::{Step, WsScript, spawn_ws_server_seq};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 use url::Url;
 use wiremock::matchers::{body_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -126,6 +127,8 @@ struct Harness {
     store: MemoryStore,
     ws_url: Url,
     headers: UnboundedReceiver<tokio_tungstenite::tungstenite::http::HeaderMap>,
+    backoff: Backoff,
+    ws: WsConfig,
 }
 
 impl Harness {
@@ -137,26 +140,30 @@ impl Harness {
             store: MemoryStore::default(),
             ws_url: Url::parse(&format!("ws://{addr}/api/v4/websocket")).unwrap(),
             headers,
+            backoff: Backoff {
+                initial: Duration::from_millis(10),
+                max: Duration::from_millis(50),
+            },
+            // Scripted servers may stop reading while they wait on a gate, so
+            // the heartbeat is off unless a test opts in.
+            ws: WsConfig {
+                connect_timeout: Duration::from_secs(2),
+                ..WsConfig::default()
+            },
         }
     }
 
     /// A WebSocket that says hello and stays open.
     async fn quiet() -> Harness {
-        Harness::new(vec![WsScript {
-            frames: vec![hello()],
-            close: false,
-        }])
-        .await
+        Harness::new(vec![WsScript::frames(vec![hello()], false)]).await
     }
 
     fn start(&self) -> (UnboundedSender<Intent>, UnboundedReceiver<Output>) {
         spawn(EngineConfig {
             token_store: Arc::new(self.store.clone()),
             page_size: 60,
-            backoff: Backoff {
-                initial: Duration::from_millis(10),
-                max: Duration::from_millis(50),
-            },
+            backoff: self.backoff,
+            ws: self.ws,
             ws_url_override: Some(self.ws_url.clone()),
         })
     }
@@ -406,11 +413,7 @@ async fn unreachable_server_keeps_retrying_while_starting() {
 #[tokio::test]
 async fn websocket_posted_appears_in_view() {
     let live = post("p2", "u_bob", 200, "live!");
-    let h = Harness::new(vec![WsScript {
-        frames: vec![hello(), posted(&live)],
-        close: false,
-    }])
-    .await;
+    let h = Harness::new(vec![WsScript::frames(vec![hello(), posted(&live)], false)]).await;
     mount_login_ok(&h.server).await;
     mount_workspace(&h.server).await;
     let (tx, mut rx) = h.start();
@@ -423,14 +426,8 @@ async fn websocket_posted_appears_in_view() {
 #[tokio::test]
 async fn reconnect_catches_up_missed_posts() {
     let h = Harness::new(vec![
-        WsScript {
-            frames: vec![hello()],
-            close: true,
-        },
-        WsScript {
-            frames: vec![hello()],
-            close: false,
-        },
+        WsScript::frames(vec![hello()], true),
+        WsScript::frames(vec![hello()], false),
     ])
     .await;
     mount_login_ok(&h.server).await;
@@ -584,4 +581,164 @@ async fn logout_clears_token_and_state() {
     assert!(v.teams.is_empty() && v.channels.is_empty() && v.posts.is_empty());
     assert_eq!(v.open_channel, None);
     assert_eq!(h.store.load(), None);
+}
+
+fn gate() -> (oneshot::Sender<()>, Step) {
+    let (tx, rx) = oneshot::channel();
+    (tx, Step::Wait(rx))
+}
+
+fn reconnecting(v: &ViewModel) -> bool {
+    matches!(v.connection, ConnState::Reconnecting { .. })
+}
+
+#[tokio::test]
+async fn silent_websocket_is_detected_and_reconnected() {
+    let mut h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), Step::Silent]),
+        WsScript::frames(vec![hello()], false),
+    ])
+    .await;
+    h.ws = WsConfig {
+        ping_interval: Duration::from_millis(50),
+        idle_timeout: Duration::from_millis(200),
+        connect_timeout: Duration::from_secs(2),
+    };
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    until_view(&mut rx, reconnecting).await;
+    until_view(&mut rx, |v| v.connection == ConnState::Connected).await;
+}
+
+#[tokio::test]
+async fn websocket_upgrade_401_expires_session() {
+    let h = Harness::new(vec![WsScript::Reject(401)]).await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, logged_in).await;
+    let v = until_view(&mut rx, |v| !logged_in(v)).await;
+    assert_eq!(
+        v.session,
+        SessionState::LoggedOut {
+            notice: Some(EXPIRED.into())
+        }
+    );
+    assert_eq!(v.connection, ConnState::Offline);
+    assert_eq!(h.store.load(), None);
+}
+
+/// Mounts `channels/{channel}/posts?since={since}` returning `posts`.
+async fn mount_since(server: &MockServer, channel: &str, since: i64, posts: &[Post]) {
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v4/channels/{channel}/posts")))
+        .and(query_param("since", since.to_string()))
+        .respond_with(ok_json(post_list(posts)))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn catch_up_survives_a_send_during_the_outage() {
+    let (close_first, wait_close) = gate();
+    let (hello_second, wait_hello) = gate();
+    let h = Harness::new(vec![
+        WsScript::Accept(vec![Step::Text(hello()), wait_close, Step::Close]),
+        WsScript::Accept(vec![wait_hello, Step::Text(hello())]),
+    ])
+    .await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_town/posts"))
+        .and(query_param("page", "0"))
+        .respond_with(ok_json(PostList::default()))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/posts"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(post("p9", "u_me", 900, "yo")))
+        .mount(&h.server)
+        .await;
+    let missed = Post {
+        channel_id: "c_town".into(),
+        ..post("p_missed", "u_bob", 300, "while you were away")
+    };
+    mount_since(
+        &h.server,
+        "c_off",
+        100,
+        &[post("p1", "u_alice", 100, "hello")],
+    )
+    .await;
+    mount_since(&h.server, "c_town", 100, std::slice::from_ref(&missed)).await;
+
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, loaded).await;
+    tx.send(Intent::OpenChannel("c_town".into())).unwrap();
+    until_view(&mut rx, |v| v.open_channel.as_deref() == Some("c_town")).await;
+
+    close_first.send(()).unwrap();
+    until_view(&mut rx, reconnecting).await;
+    // While offline, a send moves the newest timestamp the store has seen.
+    tx.send(Intent::Send {
+        channel_id: "c_off".into(),
+        text: "yo".into(),
+    })
+    .unwrap();
+    until(&mut rx, |o| matches!(o, Output::SendOk)).await;
+
+    hello_second.send(()).unwrap();
+    let v = until_view(&mut rx, |v| post_ids(v) == ["p_missed"]).await;
+    assert_eq!(v.connection, ConnState::Connected);
+    assert_eq!(v.error, None);
+}
+
+#[tokio::test]
+async fn failed_catch_up_is_retried_from_the_original_mark() {
+    let (live_gate, wait_live) = gate();
+    let live = post("p_live", "u_bob", 500, "live");
+    let mut h = Harness::new(vec![
+        WsScript::frames(vec![hello()], true),
+        WsScript::Accept(vec![
+            Step::Text(hello()),
+            wait_live,
+            Step::Text(posted(&live)),
+        ]),
+    ])
+    .await;
+    // Slow enough that the live post lands before the catch-up retry.
+    h.backoff = Backoff {
+        initial: Duration::from_millis(300),
+        max: Duration::from_millis(300),
+    };
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/channels/c_off/posts"))
+        .and(query_param("since", "100"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    let missed = post("p_missed", "u_bob", 300, "while you were away");
+    mount_since(&h.server, "c_off", 100, std::slice::from_ref(&missed)).await;
+
+    let (tx, mut rx) = h.start();
+    tx.send(h.login()).unwrap();
+    until_view(&mut rx, |v| {
+        v.connection == ConnState::Connected && v.error.is_some() && logged_in(v)
+    })
+    .await;
+    live_gate.send(()).unwrap();
+    let v = until_view(&mut rx, |v| {
+        post_ids(v) == ["p1", "p_missed", "p_live"] && v.error.is_none()
+    })
+    .await;
+    assert_eq!(v.connection, ConnState::Connected);
 }

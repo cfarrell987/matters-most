@@ -1,8 +1,11 @@
-use futures_util::StreamExt;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
@@ -93,8 +96,41 @@ pub fn websocket_url(server: &Url) -> Url {
     url
 }
 
+/// WebSocket timing. The client pings every `ping_interval`; if no frame of
+/// any kind (pong, ping, data) arrives for `idle_timeout`, the connection is
+/// treated as dead. `connect_timeout` bounds the TCP, TLS and upgrade steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WsConfig {
+    pub ping_interval: Duration,
+    pub idle_timeout: Duration,
+    pub connect_timeout: Duration,
+}
+
+impl Default for WsConfig {
+    /// 30 s pings, 75 s idle timeout, 15 s connect timeout.
+    fn default() -> Self {
+        WsConfig {
+            ping_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(75),
+            connect_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
 pub struct WsConnection {
     stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    config: WsConfig,
+    last_frame: Instant,
+    next_ping: Instant,
+}
+
+fn connect_error(error: WsError) -> ApiError {
+    match error {
+        WsError::Http(response) if response.status() == StatusCode::UNAUTHORIZED => {
+            ApiError::Unauthorized
+        }
+        other => ApiError::Network(other.to_string()),
+    }
 }
 
 impl WsConnection {
@@ -102,8 +138,20 @@ impl WsConnection {
         Self::connect_url(&websocket_url(server), token).await
     }
 
-    /// Connects to an exact `ws(s)://` URL with the bearer token.
+    /// Connects to an exact `ws(s)://` URL with the bearer token and the
+    /// default `WsConfig`.
     pub async fn connect_url(url: &Url, token: &str) -> Result<WsConnection, ApiError> {
+        Self::connect_url_with(url, token, WsConfig::default()).await
+    }
+
+    /// Connects to an exact `ws(s)://` URL with the bearer token. A 401 on the
+    /// upgrade is `Unauthorized`; running out of `connect_timeout` is
+    /// `Network("timeout")`.
+    pub async fn connect_url_with(
+        url: &Url,
+        token: &str,
+        config: WsConfig,
+    ) -> Result<WsConnection, ApiError> {
         ensure_crypto_provider();
         let mut request = url
             .as_str()
@@ -113,24 +161,51 @@ impl WsConnection {
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
         auth.set_sensitive(true);
         request.headers_mut().insert("Authorization", auth);
-        let (stream, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| ApiError::Network(e.to_string()))?;
-        Ok(WsConnection { stream })
+        let (stream, _) = tokio::time::timeout(
+            config.connect_timeout,
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        .map_err(|_| ApiError::Network("timeout".into()))?
+        .map_err(connect_error)?;
+        let now = Instant::now();
+        Ok(WsConnection {
+            stream,
+            config,
+            last_frame: now,
+            next_ping: now + config.ping_interval,
+        })
     }
 
-    /// Next parsed event; `None` when the socket closes.
+    /// Next parsed event; `None` when the socket closes or goes quiet for
+    /// longer than the idle timeout. Sends pings as they fall due.
+    /// Cancel-safe: dropping the future loses no received event.
     pub async fn next_event(&mut self) -> Option<Result<WsEvent, ApiError>> {
         loop {
-            match self.stream.next().await? {
-                Ok(Message::Text(text)) => match parse_event(text.as_str()) {
-                    Ok(None) => continue,
-                    Ok(Some(event)) => return Some(Ok(event)),
-                    Err(e) => return Some(Err(e)),
-                },
-                Ok(Message::Close(_)) => return None,
-                Ok(_) => continue,
-                Err(e) => return Some(Err(ApiError::Network(e.to_string()))),
+            let idle_deadline = self.last_frame + self.config.idle_timeout;
+            tokio::select! {
+                // Frames that are already buffered win over a lapsed deadline.
+                biased;
+                frame = self.stream.next() => {
+                    self.last_frame = Instant::now();
+                    match frame? {
+                        Ok(Message::Text(text)) => match parse_event(text.as_str()) {
+                            Ok(None) => continue,
+                            Ok(Some(event)) => return Some(Ok(event)),
+                            Err(e) => return Some(Err(e)),
+                        },
+                        Ok(Message::Close(_)) => return None,
+                        Ok(_) => continue,
+                        Err(e) => return Some(Err(ApiError::Network(e.to_string()))),
+                    }
+                }
+                _ = tokio::time::sleep_until(self.next_ping) => {
+                    self.next_ping = Instant::now() + self.config.ping_interval;
+                    if let Err(e) = self.stream.send(Message::Ping(Default::default())).await {
+                        return Some(Err(ApiError::Network(e.to_string())));
+                    }
+                }
+                _ = tokio::time::sleep_until(idle_deadline) => return None,
             }
         }
     }

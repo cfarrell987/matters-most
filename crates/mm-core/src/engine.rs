@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mm_api::{ApiError, ChannelType, Client, User, WsConnection, WsEvent};
+use mm_api::{ApiError, ChannelType, Client, User, WsConfig, WsConnection, WsEvent, websocket_url};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use url::Url;
@@ -72,17 +72,21 @@ pub struct EngineConfig {
     pub token_store: Arc<dyn TokenStore>,
     pub page_size: u32,
     pub backoff: Backoff,
+    /// WebSocket heartbeat and connect timeouts.
+    pub ws: WsConfig,
     /// Test-only: connect the WebSocket here instead of the server's URL.
     pub ws_url_override: Option<Url>,
 }
 
 impl EngineConfig {
-    /// Defaults: 60 posts per page, 1 s to 30 s backoff, no WS override.
+    /// Defaults: 60 posts per page, 1 s to 30 s backoff, default `WsConfig`,
+    /// no WS override.
     pub fn new(token_store: Arc<dyn TokenStore>) -> EngineConfig {
         EngineConfig {
             token_store,
             page_size: 60,
             backoff: Backoff::default(),
+            ws: WsConfig::default(),
             ws_url_override: None,
         }
     }
@@ -107,6 +111,8 @@ enum TimerKind {
     Resume,
     /// Reopen the WebSocket.
     Reconnect,
+    /// Retry a failed catch-up while the socket is up.
+    CatchUp,
 }
 
 enum Event {
@@ -133,11 +139,17 @@ struct Engine {
     error: Option<String>,
     paging: HashMap<String, Paging>,
     ws: Option<WsConnection>,
+    /// The `Resume` or `Reconnect` timer.
     timer: Option<(Instant, TimerKind)>,
+    /// When to retry a failed catch-up.
+    catch_up_timer: Option<Instant>,
     resume_attempt: u32,
     reconnect_attempt: u32,
-    /// Set when the socket drops; the next `Hello` triggers catch-up.
-    needs_catch_up: bool,
+    catch_up_attempt: u32,
+    /// Set when the socket drops: posts newer than this may have been missed.
+    /// Kept (and only ever lowered) until a catch-up succeeds, because REST
+    /// results seen in the meantime move `Store::newest_seen_at` past the gap.
+    catch_up_since: Option<i64>,
     last_view: Option<ViewModel>,
 }
 
@@ -193,9 +205,11 @@ impl Engine {
             paging: HashMap::new(),
             ws: None,
             timer: None,
+            catch_up_timer: None,
             resume_attempt: 0,
             reconnect_attempt: 0,
-            needs_catch_up: false,
+            catch_up_attempt: 0,
+            catch_up_since: None,
             last_view: None,
         }
     }
@@ -212,22 +226,36 @@ impl Engine {
                 },
                 ws = next_ws(&mut self.ws) => Event::Ws(ws),
                 kind = wait_timer(self.timer) => Event::Timer(kind),
+                kind = wait_timer(self.catch_up_timer.map(|at| (at, TimerKind::CatchUp))) => {
+                    Event::Timer(kind)
+                }
             };
             match event {
                 Event::Intent(intent) => self.handle_intent(intent).await,
                 Event::Ws(event) => self.handle_ws(event).await,
-                Event::Timer(kind) => {
-                    self.timer = None;
-                    match kind {
-                        TimerKind::Resume => self.resume().await,
-                        TimerKind::Reconnect => self.connect_ws().await,
-                    }
-                }
+                Event::Timer(kind) => self.timer_fired(kind).await,
                 Event::Shutdown => break,
             }
             self.emit();
         }
         tracing::debug!("engine stopped");
+    }
+
+    async fn timer_fired(&mut self, kind: TimerKind) {
+        match kind {
+            TimerKind::Resume => {
+                self.timer = None;
+                self.resume().await;
+            }
+            TimerKind::Reconnect => {
+                self.timer = None;
+                self.connect_ws().await;
+            }
+            TimerKind::CatchUp => {
+                self.catch_up_timer = None;
+                self.retry_catch_up().await;
+            }
+        }
     }
 
     /// Sends a view snapshot if it differs from the last one sent.
@@ -262,9 +290,11 @@ impl Engine {
         self.paging.clear();
         self.ws = None;
         self.timer = None;
+        self.catch_up_timer = None;
         self.resume_attempt = 0;
         self.reconnect_attempt = 0;
-        self.needs_catch_up = false;
+        self.catch_up_attempt = 0;
+        self.catch_up_since = None;
         self.error = None;
         self.conn = ConnState::Offline;
     }
@@ -596,12 +626,17 @@ impl Engine {
         if self.reconnect_attempt == 0 {
             self.set_conn(ConnState::Connecting);
         }
-        let result = match (&self.config.ws_url_override, client.token()) {
-            (Some(url), Some(token)) => WsConnection::connect_url(url, token).await,
-            _ => client.websocket().await,
+        let Some(token) = client.token() else {
+            return self.expire();
         };
-        match result {
+        let url = match &self.config.ws_url_override {
+            Some(url) => url.clone(),
+            None => websocket_url(client.server_url()),
+        };
+        match WsConnection::connect_url_with(&url, token, self.config.ws).await {
             Ok(ws) => self.ws = Some(ws),
+            // The upgrade was refused with a 401: same as a REST 401.
+            Err(ApiError::Unauthorized) => self.expire(),
             Err(error) => {
                 tracing::warn!(%error, "websocket connect failed");
                 self.connection_lost();
@@ -612,7 +647,10 @@ impl Engine {
     /// Drops the socket and schedules a reconnect with the backoff.
     fn connection_lost(&mut self) {
         self.ws = None;
-        self.needs_catch_up = true;
+        let seen = self.store.newest_seen_at;
+        self.catch_up_since = Some(self.catch_up_since.map_or(seen, |since| since.min(seen)));
+        // The next `Hello` catches up; a pending retry is moot.
+        self.catch_up_timer = None;
         self.reconnect_attempt += 1;
         let attempt = self.reconnect_attempt;
         let delay = self.config.backoff.delay(attempt);
@@ -640,15 +678,10 @@ impl Engine {
         let result = match event {
             WsEvent::Hello { .. } => {
                 self.reconnect_attempt = 0;
+                self.catch_up_attempt = 0;
+                self.error = None;
                 self.set_conn(ConnState::Connected);
-                if self.needs_catch_up {
-                    let result = self.catch_up(&client).await;
-                    // On failure, the next reconnect tries again.
-                    self.needs_catch_up = result.is_err();
-                    result
-                } else {
-                    Ok(())
-                }
+                self.run_catch_up(&client).await
             }
             WsEvent::Posted(post) | WsEvent::PostEdited(post) | WsEvent::PostDeleted(post) => {
                 self.store.upsert_post(post);
@@ -662,10 +695,50 @@ impl Engine {
         }
     }
 
-    /// Fetches posts created while the socket was down, for every channel
-    /// with loaded posts.
-    async fn catch_up(&mut self, client: &Client) -> Result<(), ApiError> {
-        let since = self.store.newest_seen_at;
+    /// The catch-up retry timer fired: try again if the socket is still up.
+    async fn retry_catch_up(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.ws.is_none() || self.conn != ConnState::Connected {
+            return;
+        }
+        if let Err(error) = self.run_catch_up(&client).await {
+            self.rest_failed(error);
+        }
+    }
+
+    /// Catches up from `catch_up_since`, if set. Clears the mark on success;
+    /// on failure keeps it and schedules a retry with the backoff.
+    async fn run_catch_up(&mut self, client: &Client) -> Result<(), ApiError> {
+        let Some(since) = self.catch_up_since else {
+            return Ok(());
+        };
+        if since == 0 {
+            // Nothing was loaded before the drop, so nothing can be missing.
+            self.catch_up_since = None;
+            return Ok(());
+        }
+        match self.catch_up(client, since).await {
+            Ok(()) => {
+                self.catch_up_since = None;
+                self.catch_up_attempt = 0;
+                self.error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.catch_up_attempt += 1;
+                let delay = self.config.backoff.delay(self.catch_up_attempt);
+                tracing::warn!(%error, ?delay, "catch-up failed; will retry");
+                self.catch_up_timer = Some(Instant::now() + delay);
+                Err(error)
+            }
+        }
+    }
+
+    /// Fetches posts created since `since`, for every channel with loaded
+    /// posts.
+    async fn catch_up(&mut self, client: &Client, since: i64) -> Result<(), ApiError> {
         let mut channels: HashSet<String> = self.paging.keys().cloned().collect();
         channels.extend(self.store.channel_posts.keys().cloned());
         let mut channels: Vec<String> = channels.into_iter().collect();

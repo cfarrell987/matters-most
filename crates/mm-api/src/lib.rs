@@ -6,4 +6,4 @@ pub mod ws;
 pub use client::{Client, normalize_server_url};
 pub use error::{ApiError, MFA_REQUIRED_ERROR_ID};
 pub use models::*;
-pub use ws::{WsConnection, WsEvent, parse_event, websocket_url};
+pub use ws::{WsConfig, WsConnection, WsEvent, parse_event, websocket_url};

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use reqwest::{Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,6 +32,11 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
+/// Bounds establishing a TCP + TLS connection for a REST call.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds a whole REST call, including reading the body.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -47,6 +54,8 @@ impl Client {
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("matters-most/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| ApiError::Network(e.to_string()))?;
         Ok(Client {

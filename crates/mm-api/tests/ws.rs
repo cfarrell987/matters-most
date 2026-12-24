@@ -1,6 +1,8 @@
 mod support;
 
-use mm_api::{ApiError, Client, WsConnection, WsEvent, parse_event, websocket_url};
+use std::time::Duration;
+
+use mm_api::{ApiError, Client, WsConfig, WsConnection, WsEvent, parse_event, websocket_url};
 use url::Url;
 
 const POST_JSON: &str = r#"{\"id\":\"p1\",\"message\":\"hi\",\"channel_id\":\"c1\"}"#;
@@ -121,4 +123,89 @@ async fn connect_url_uses_exact_url_and_bearer_token() {
     ));
     let headers = server.await.unwrap();
     assert_eq!(headers["authorization"], "Bearer t");
+}
+
+const HELLO: &str =
+    r#"{"event":"hello","data":{"server_version":"11.4.0","connection_id":"c"},"seq":0}"#;
+
+fn fast_heartbeat() -> WsConfig {
+    WsConfig {
+        ping_interval: Duration::from_millis(50),
+        idle_timeout: Duration::from_millis(200),
+        ..WsConfig::default()
+    }
+}
+
+#[test]
+fn ws_config_defaults() {
+    let c = WsConfig::default();
+    assert_eq!(c.ping_interval, Duration::from_secs(30));
+    assert_eq!(c.idle_timeout, Duration::from_secs(75));
+    assert_eq!(c.connect_timeout, Duration::from_secs(15));
+}
+
+#[tokio::test]
+async fn silent_server_ends_stream_after_idle_timeout() {
+    let addr = support::spawn_ws_server_open(vec![HELLO.to_string()], false).await;
+    let url = Url::parse(&format!("ws://{addr}/")).unwrap();
+    let mut conn = WsConnection::connect_url_with(&url, "t", fast_heartbeat())
+        .await
+        .unwrap();
+    assert!(matches!(
+        conn.next_event().await,
+        Some(Ok(WsEvent::Hello { .. }))
+    ));
+    let end = tokio::time::timeout(Duration::from_secs(5), conn.next_event())
+        .await
+        .expect("idle timeout should end the stream");
+    assert!(end.is_none(), "expected None, got {end:?}");
+}
+
+#[tokio::test]
+async fn answered_pings_keep_connection_alive() {
+    let addr = support::spawn_ws_server_open(vec![HELLO.to_string()], true).await;
+    let url = Url::parse(&format!("ws://{addr}/")).unwrap();
+    let mut conn = WsConnection::connect_url_with(&url, "t", fast_heartbeat())
+        .await
+        .unwrap();
+    assert!(matches!(
+        conn.next_event().await,
+        Some(Ok(WsEvent::Hello { .. }))
+    ));
+    // Three idle timeouts pass; pongs keep it open, so nothing is returned.
+    let waited = tokio::time::timeout(Duration::from_millis(600), conn.next_event()).await;
+    assert!(waited.is_err(), "connection ended: {waited:?}");
+}
+
+#[tokio::test]
+async fn upgrade_rejected_with_401_is_unauthorized() {
+    let addr = support::spawn_rejecting_server(401).await;
+    let url = Url::parse(&format!("ws://{addr}/")).unwrap();
+    let result = WsConnection::connect_url(&url, "bogus").await;
+    assert_eq!(result.err(), Some(ApiError::Unauthorized));
+}
+
+#[tokio::test]
+async fn upgrade_rejected_with_500_is_network_error() {
+    let addr = support::spawn_rejecting_server(500).await;
+    let url = Url::parse(&format!("ws://{addr}/")).unwrap();
+    let err = WsConnection::connect_url(&url, "t").await.err();
+    assert!(matches!(err, Some(ApiError::Network(_))), "{err:?}");
+}
+
+#[tokio::test]
+async fn connect_times_out_when_server_never_answers() {
+    let addr = support::spawn_blackhole().await;
+    let url = Url::parse(&format!("ws://{addr}/")).unwrap();
+    let config = WsConfig {
+        connect_timeout: Duration::from_millis(100),
+        ..WsConfig::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        WsConnection::connect_url_with(&url, "t", config),
+    )
+    .await
+    .expect("connect should give up on its own");
+    assert_eq!(result.err(), Some(ApiError::Network("timeout".into())));
 }
