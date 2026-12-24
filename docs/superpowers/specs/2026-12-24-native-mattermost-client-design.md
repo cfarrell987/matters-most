@@ -23,7 +23,11 @@ A native desktop Mattermost client, written in Rust, for Linux, Windows and macO
 - **Collapsed Reply Threads (CRT), both modes.** The owner uses CRT on, but both modes must work and be switchable from inside the app.
   - CRT on: replies stay out of the channel view (root posts show a reply count and participants); a "Threads" view lists followed threads with their own unread and mention counts; follow/unfollow a thread; thread WebSocket events are handled.
   - CRT off: replies appear inline in the channel, and normal channel unread rules apply.
-  - The toggle writes the user's server-side preference (the same `display_settings` / `collapsed_reply_threads` preference the webapp uses), so it stays in step with the official clients. It honours the server's admin setting: hidden when CRT is `always_on` or `disabled`.
+  - **The user decides, whatever the server's admin setting.** The toggle is always shown. How replies are displayed is a client-side choice: the posts API can be asked for collapsed or inline posts, and channel membership carries both counts (`msg_count`/`mention_count` and the `_root` variants), so either mode can be built from the same data. *(Revised 2026-12-24: the earlier text hid the toggle when the admin forced CRT on or off.)*
+    - Server CRT `default_on` / `default_off`: the toggle also writes the user's server-side preference (the same `display_settings` / `collapsed_reply_threads` preference the webapp uses), so the official clients follow.
+    - Server CRT `always_on` / `disabled`: the server won't take the preference, so the choice is stored locally in this app only. The first run starts in the mode the server would show.
+    - Inline mode under `always_on`: channel unreads use the full counts, not the `_root` ones; the server's thread follow state is left untouched.
+    - Collapsed mode under `disabled`: reply counts and the thread panel work from post data. The followed-threads inbox depends on the server's threads API, and is hidden if the server refuses it.
   - Switching modes rebuilds the derived unread state and reloads the open channel; no restart.
   - Build order: CRT on first, since it's the owner's daily mode, then CRT off. Keep both behind one interface in `mm-core` from the start so the second mode isn't a retrofit.
 - Reactions: show, add and remove.
