@@ -267,7 +267,10 @@ async fn login_success_saves_token_and_loads_first_channel() {
     assert_eq!(v.teams[0].display_name, "Acme");
     // First Open channel by name; the Private one sorts earlier but is skipped.
     assert_eq!(v.open_channel.as_deref(), Some("c_off"));
-    assert_eq!(v.channels.len(), 3);
+    assert_eq!(
+        v.sections.iter().map(|s| s.channels.len()).sum::<usize>(),
+        3
+    );
     assert_eq!(post_ids(&v), ["p1"]);
     assert_eq!(v.posts[0].author, "alice");
     assert_eq!(
@@ -578,7 +581,7 @@ async fn logout_clears_token_and_state() {
     let v = until_view(&mut rx, |v| !logged_in(v)).await;
     assert_eq!(v.session, SessionState::LoggedOut { notice: None });
     assert_eq!(v.connection, ConnState::Offline);
-    assert!(v.teams.is_empty() && v.channels.is_empty() && v.posts.is_empty());
+    assert!(v.teams.is_empty() && v.sections.is_empty() && v.posts.is_empty());
     assert_eq!(v.open_channel, None);
     assert_eq!(h.store.load(), None);
 }

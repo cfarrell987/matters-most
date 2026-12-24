@@ -115,7 +115,7 @@ fn teams(vm: &ViewModel) -> Element<'_, Message> {
 }
 
 fn sidebar(vm: &ViewModel) -> Element<'_, Message> {
-    let channels = vm.channels.iter().map(|channel| {
+    let channels = vm.sections.iter().flat_map(|s| &s.channels).map(|channel| {
         let open = vm.open_channel.as_deref() == Some(channel.id.as_str());
         button(text(&channel.label))
             .width(Fill)
@@ -138,7 +138,12 @@ fn centre<'a>(vm: &'a ViewModel, draft: &'a str, sending: bool) -> Element<'a, M
     let label = vm
         .open_channel
         .as_deref()
-        .and_then(|id| vm.channels.iter().find(|c| c.id == id))
+        .and_then(|id| {
+            vm.sections
+                .iter()
+                .flat_map(|s| &s.channels)
+                .find(|c| c.id == id)
+        })
         .map(|c| c.label.as_str())
         .unwrap_or("");
     let header = container(text(label).size(18).font(Font {
