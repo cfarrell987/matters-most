@@ -219,3 +219,15 @@ async fn requests_use_server_subpath() {
         .with_token("t".into());
     assert_eq!(c.me().await.unwrap().id, "u1");
 }
+
+#[tokio::test]
+async fn ping_gets_system_ping() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/system/ping"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Client::new(&server.uri()).unwrap().ping().await.unwrap();
+}

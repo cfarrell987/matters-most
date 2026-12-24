@@ -41,6 +41,28 @@ so you can post without a session:
 - No API mismatches were found: login, teams, channels, post creation and the
   WebSocket `posted` event all worked unchanged.
 
+## TLS check
+
+`crates/mm-api/tests/tls.rs` holds two `#[ignore]` tests that need an https
+server in `MM_TLS_URL`. Each sends one unauthenticated request: `GET
+api/v4/system/ping`, and a wss upgrade with a bogus token.
+
+```
+MM_TLS_URL=https://community.mattermost.com cargo test -p mm-api --test tls -- --ignored --nocapture
+```
+
+| Date | Server | `tls_rest_ping` | `tls_websocket_handshake_completes` |
+|------|--------|-----------------|-------------------------------------|
+| 2026-12-24 | https://community.mattermost.com | PASS | PASS: upgrade accepted (101) |
+
+The wss test accepts either a completed upgrade or a 401 refusal, since both
+need a finished TLS handshake. Mattermost does not refuse the upgrade for an
+invalid token. Verified on the local 11.4.0 container: the upgrade returns 101,
+no `hello` follows, and the server resets the socket a few seconds later. So a
+revoked token surfaces on the WebSocket only as repeated drops, not as a 401.
+The client still maps a 401 on the upgrade to `ApiError::Unauthorized`, which
+the engine treats like a REST 401.
+
 ## Manual smoke results
 
 Run 2026-12-24 by driving the release build with `xdotool` against the container

@@ -145,6 +145,12 @@ impl Client {
         Self::decode(self.send(request).await?).await
     }
 
+    /// `GET system/ping`; needs no session.
+    pub async fn ping(&self) -> Result<(), ApiError> {
+        let _: serde_json::Value = self.get("system/ping").await?;
+        Ok(())
+    }
+
     pub async fn me(&self) -> Result<User, ApiError> {
         self.get("users/me").await
     }
