@@ -127,7 +127,32 @@ localhost still works while it is off the bridge network).
 | 10000×10000 16-bit grayscale PNG loads | PASS | Streamed row by row |
 | 80-image channel scrolled top/bottom/top | PASS | Flat 155.7 MB RSS / 113.6 MB PSS across passes (was 253 MB RSS and climbing before Plan 3b) |
 
-Not yet run: the side-by-side baseline against the official desktop app (needs a one-off sign-in), the first-frame theme check under both OS schemes, and a throttled-link check of the 30 s idle timeout.
+Not yet run: the first-frame theme check under both OS schemes, and a throttled-link check of the 30 s idle timeout.
+
+## Baseline: official desktop app vs matters-most
+
+2026-12-24. matters-most at 5644f82 (release). Official Mattermost Desktop v6.3.2 (Electron 43), built from source and run isolated from the owner's own install: fake HOME and XDG folders, its own `--dataDir`, basic password store, autostart off (`~/dev/mm-baseline/run-baseline.sh`).
+
+Both clients were signed in as alice on the 11.4 test server, in a 1024×768 window, and driven through identical input by `scripts/bench-vs-official.sh`.
+
+Measurement method:
+- Memory is the PSS summed over the whole process tree (every Electron process for the official app), taken at the end of each scenario.
+- The peak is sampled once a second, so short decode spikes can fall between samples.
+- CPU is user plus system time across the tree for the scenario.
+- "Visually complete" is when the window first matches its settled frame.
+
+| Scenario | matters-most | Official app | Ratio |
+|----------|--------------|--------------|-------|
+| Startup: window shown / visually complete | 0.13 s / 0.35 s | 0.45 s / 3.33 s | 9.5× faster to complete |
+| Idle 2 min in Off-Topic: PSS, CPU | 72.7 MB, 0.0 s | 534.5 MB (peak 605), 0.7 s | 7.4× less memory |
+| Scroll Test, 1,000 posts (750 wheel ticks up, 750 down): PSS, CPU | 80.4 MB, 3.6 s | 598.3 MB (peak 1,032), 38.2 s | 7.4× less memory, 10.6× less CPU |
+| Image Test, 80 images (top/bottom/top): PSS, CPU | 109.5 MB (peak 114, sampled), 2.3 s | 585.7 MB (peak 696), 14.6 s | 5.3× less memory, 6.3× less CPU |
+| Switch through 5 channels: PSS, CPU | 141.5 MB, 0.2 s | 669.0 MB, 1.2 s | 4.7× less memory |
+
+Notes:
+- **Image Test workloads differ.** The official app showed broken-image boxes for the three huge external test images (12000×9000 JPEG, 108 MP progressive JPEG, 10000×10000 PNG). Those are served from `127.0.0.1:8099` on the host, which the server container can't reach to fetch image metadata. matters-most fetched and decoded all three, so it did strictly more work in that scenario.
+- **The decode spike is missed by the sampler.** The 108 MP progressive decode briefly took matters-most to about 770 MB earlier (see Plan 3b smoke); the 1 s sampler didn't catch it.
+- **RSS summed over Electron's processes double-counts shared pages** (1.6–1.7 GB). PSS is the fair comparison.
 
 ## RSS baseline
 
