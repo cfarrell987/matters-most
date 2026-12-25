@@ -681,21 +681,22 @@ impl App {
     }
 
     /// Drops the editor and delete confirmation whose post is gone from
-    /// its list, or no longer allows the action (a pane closed or moved to
-    /// another root takes its posts with it).
+    /// its list, or no longer yours to change (a pane closed or moved to
+    /// another root takes its posts with it). The editor outlives the edit
+    /// window, so a refused save still finds it and keeps your text.
     fn prune_edit_state(&mut self) {
-        let allowed = |vm: &ViewModel, id: &str, in_pane: bool, edit: bool| {
+        let allowed = |vm: &ViewModel, id: &str, in_pane: bool| {
             list_posts(vm, in_pane)
                 .find(|p| p.id == id)
-                .is_some_and(|p| if edit { p.can_edit } else { p.can_delete })
+                .is_some_and(|p| p.can_delete)
         };
         if let Some(e) = &self.editing
-            && !allowed(&self.view, &e.post_id, e.in_pane, true)
+            && !allowed(&self.view, &e.post_id, e.in_pane)
         {
             self.editing = None;
         }
         if let Some(d) = &self.deleting
-            && !allowed(&self.view, &d.post_id, d.in_pane, false)
+            && !allowed(&self.view, &d.post_id, d.in_pane)
         {
             self.deleting = None;
         }

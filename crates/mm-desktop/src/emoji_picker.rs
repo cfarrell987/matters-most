@@ -25,6 +25,20 @@ const TAB_LIMIT: usize = 240;
 /// Id of the search input, so opening the picker can focus it.
 pub const SEARCH_ID: &str = "emoji-picker-search";
 
+/// `base` with the picker card (if open) stacked over it. The result is a
+/// stack either way, so `base` keeps its widget state (a list's scroll
+/// offset, the composer) when the picker opens or closes.
+pub fn layered<'a>(
+    base: Element<'a, Message>,
+    overlay: Option<Element<'a, Message>>,
+) -> iced::widget::Stack<'a, Message> {
+    let layers = stack![base];
+    match overlay {
+        Some(card) => layers.push(card),
+        None => layers,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerTab {
     Recent,
@@ -284,6 +298,7 @@ pub fn escape_pressed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use iced::keyboard::{Event::KeyPressed, Key, Location, Modifiers, key};
 
     fn press(named: key::Named) -> iced::Event {

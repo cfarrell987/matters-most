@@ -521,10 +521,13 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
     ]
     .width(Fill)
     .height(Fill);
-    match screen.picker.filter(|p| !p.in_pane) {
-        Some(p) => stack![centre, emoji_picker::overlay(p, vm, images)].into(),
-        None => centre.into(),
-    }
+    // Always a stack, so the list keeps its widget state (scroll offset,
+    // sensors, composer) when the picker opens or closes.
+    let card = screen
+        .picker
+        .filter(|p| !p.in_pane)
+        .map(|p| emoji_picker::overlay(p, vm, images));
+    emoji_picker::layered(centre.into(), card).into()
 }
 
 /// A spacer sensor's key: a hash of the first post it covers, so it needs

@@ -2,9 +2,7 @@
 //! replies and a reply box. Also the text of thread summaries and reply
 //! labels the other views show.
 
-use iced::widget::{
-    Space, button, column, container, row, rule, scrollable, stack, text, text_input,
-};
+use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length};
 use mm_core::{ModeScope, PostItem, ReplyContext, ThreadPane, ThreadSummary};
 
@@ -168,13 +166,16 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
     ]
     .width(Length::Fixed(PANE_WIDTH))
     .height(Fill);
-    match screen.picker.filter(|p| p.in_pane) {
-        Some(p) => stack![pane, emoji_picker::overlay(p, vm, images)]
-            .width(Length::Fixed(PANE_WIDTH))
-            .height(Fill)
-            .into(),
-        None => pane.into(),
-    }
+    // Always a stack, so the list keeps its scroll offset when the picker
+    // opens or closes.
+    let card = screen
+        .picker
+        .filter(|p| p.in_pane)
+        .map(|p| emoji_picker::overlay(p, vm, images));
+    emoji_picker::layered(pane.into(), card)
+        .width(Length::Fixed(PANE_WIDTH))
+        .height(Fill)
+        .into()
 }
 
 #[cfg(test)]

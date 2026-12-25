@@ -1665,7 +1665,21 @@ fn view_without_the_post_clears_edit_state() {
     };
     let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
     assert!(app.editing.is_none() && app.deleting.is_none());
-    // Losing can_edit clears the editor too.
+    // Losing can_delete (no longer yours, or deleted) clears the editor too.
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let mut view = (*app.view).clone();
+    view.posts[0].can_edit = false;
+    view.posts[0].can_delete = false;
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(app.editing.is_none());
+}
+
+#[test]
+fn editor_survives_the_edit_window_closing_and_keeps_the_403_text() {
     let (mut app, _rx) = app_with_posts();
     let _ = app.update(Message::EditClicked {
         post_id: "p1".into(),
@@ -1674,7 +1688,15 @@ fn view_without_the_post_clears_edit_state() {
     let mut view = (*app.view).clone();
     view.posts[0].can_edit = false;
     let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
-    assert!(app.editing.is_none());
+    assert!(app.editing.is_some());
+    let _ = app.update(Message::Engine(Output::EditFailed {
+        post_id: "p1".into(),
+        text: "my words".into(),
+        error: "too late".into(),
+    }));
+    let e = app.editing.as_ref().expect("editor stays open");
+    assert_eq!(e.content.text().trim_end(), "my words");
+    assert_eq!(e.error.as_deref(), Some("too late"));
 }
 
 #[test]
