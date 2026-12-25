@@ -224,7 +224,19 @@ fn crt_reply_all_level_needs_following() {
     let n = run(&s, &p, &[], &followers(Some(vec!["me"]))).unwrap();
     assert_eq!(n.root_id.as_deref(), Some("r1"));
     assert_eq!(n.title, "Reply in Town Square");
-    assert!(run(&s, &p, &[], &followers(None)).is_ok());
+    // The server leaves `followers` out when nobody follows.
+    assert_eq!(run(&s, &p, &[], &followers(None)), Err(Skip::NotFollowing));
+}
+
+#[test]
+fn crt_reply_without_server_threads_skips_follow_check() {
+    let mut s = store_with("all", "default");
+    s.crt_server = "disabled".into();
+    s.local_reply_mode = Some(ReplyMode::Collapsed);
+    let mut p = post("c1", "bob", "reply");
+    p.root_id = "r1".into();
+    let n = run(&s, &p, &[], &meta()).unwrap();
+    assert_eq!(n.root_id.as_deref(), Some("r1"));
 }
 
 #[test]
@@ -255,12 +267,16 @@ fn focus_rules() {
     s.threads_view = false;
     let mut reply = post("c1", "bob", "reply");
     reply.root_id = "r1".into();
+    let following = PostedMeta {
+        followers: Some(vec!["me".into()]),
+        ..Default::default()
+    };
     assert!(
-        run(&s, &reply, &[], &meta()).is_ok(),
+        run(&s, &reply, &[], &following).is_ok(),
         "only its channel open"
     );
     s.open_thread = Some("r1".into());
-    assert_eq!(run(&s, &reply, &[], &meta()), Err(Skip::ThreadOpen));
+    assert_eq!(run(&s, &reply, &[], &following), Err(Skip::ThreadOpen));
 }
 
 fn keys(list: &[(&str, bool)]) -> Vec<MentionKey> {

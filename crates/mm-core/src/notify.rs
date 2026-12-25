@@ -109,8 +109,10 @@ pub fn decide(
     }
     let kind = channel_kind(store, post, meta);
     let crt_reply = store.crt_enabled() && !post.root_id.is_empty();
-    let followers = meta.followers.as_deref();
-    let following = followers.is_some_and(|f| f.contains(&me.id));
+    let following = meta
+        .followers
+        .as_deref()
+        .is_some_and(|f| f.contains(&me.id));
     let channel_level = member.notify_props.desktop.as_str();
     let user_level = me.notify_props.desktop.as_str();
     let mut level = match channel_level {
@@ -137,7 +139,11 @@ pub fn decide(
                 return Err(Skip::NotMentioned);
             }
         }
-        _ if crt_reply && followers.is_some() && !following => return Err(Skip::NotFollowing),
+        // The server omits `followers` when nobody needs notifying; only a
+        // server without threads (CRT disabled) has no following at all.
+        _ if crt_reply && store.crt_server != "disabled" && !following => {
+            return Err(Skip::NotFollowing);
+        }
         _ => {}
     }
     if store.focused {
