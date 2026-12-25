@@ -365,6 +365,8 @@ impl App {
                     self.draft = text;
                 }
             }
+            // The inline editor that handles these comes with its UI.
+            Message::Engine(Output::EditOk { .. } | Output::EditFailed { .. }) => {}
             Message::LoginServer(s) => self.login.server = s,
             Message::LoginUser(s) => self.login.login_id = s,
             Message::LoginPassword(s) => self.login.password = s,

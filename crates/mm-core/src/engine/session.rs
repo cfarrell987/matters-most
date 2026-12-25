@@ -37,6 +37,7 @@ impl Engine {
         self.thread_read_due = false;
         self.thread_reads = Default::default();
         self.media.reset();
+        self.interactions = Default::default();
     }
 
     /// The token was rejected: clear it and ask for a new sign-in.

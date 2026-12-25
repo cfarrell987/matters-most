@@ -4,6 +4,7 @@
 mod connection;
 mod effects;
 mod intents;
+mod interactions;
 mod media;
 mod session;
 mod threads;
@@ -183,6 +184,7 @@ struct Engine {
     thread_read_due: bool,
     thread_reads: threads::HeldReads,
     media: media::Media,
+    interactions: interactions::Interactions,
 }
 
 /// Waits for the next WebSocket event, or forever when there is no socket.
@@ -255,6 +257,7 @@ impl Engine {
             drops_before_hello: 0,
             presence_at: None,
             media: media::Media::new(),
+            interactions: Default::default(),
         }
     }
 
@@ -390,6 +393,15 @@ impl Engine {
             Intent::LoadMoreThreads => self.load_more_threads().await,
             Intent::FollowThread { root_id, follow } => self.follow_thread(root_id, follow).await,
             Intent::SetReplyMode(mode) => self.set_reply_mode(mode).await,
+            Intent::AddReaction { post_id, emoji } => self.react(post_id, emoji, true).await,
+            Intent::RemoveReaction { post_id, emoji } => self.react(post_id, emoji, false).await,
+            Intent::EditPost { post_id, text } => self.edit_post(post_id, text).await,
+            Intent::DeletePost(post_id) => self.delete_post(post_id).await,
+            Intent::Typing {
+                channel_id,
+                root_id,
+            } => self.typing(channel_id, root_id).await,
+            Intent::LoadCustomEmoji => self.load_custom_emoji().await,
         }
     }
 

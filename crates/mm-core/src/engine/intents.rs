@@ -48,6 +48,29 @@ pub enum Intent {
         follow: bool,
     },
     SetReplyMode(ReplyMode),
+    /// Add my reaction `emoji` (a name, without colons) to a post.
+    AddReaction {
+        post_id: String,
+        emoji: String,
+    },
+    RemoveReaction {
+        post_id: String,
+        emoji: String,
+    },
+    /// Replace a post's message with `text`.
+    EditPost {
+        post_id: String,
+        text: String,
+    },
+    /// Delete a post (id).
+    DeletePost(String),
+    /// I typed in a composer: in a channel, or with `root_id` in a thread.
+    Typing {
+        channel_id: String,
+        root_id: Option<String>,
+    },
+    /// Fetch the server's custom emoji; a no-op once loaded.
+    LoadCustomEmoji,
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -95,6 +118,31 @@ impl fmt::Debug for Intent {
                 .field("follow", follow)
                 .finish(),
             Intent::SetReplyMode(mode) => f.debug_tuple("SetReplyMode").field(mode).finish(),
+            Intent::AddReaction { post_id, emoji } => f
+                .debug_struct("AddReaction")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .finish(),
+            Intent::RemoveReaction { post_id, emoji } => f
+                .debug_struct("RemoveReaction")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .finish(),
+            Intent::EditPost { post_id, text } => f
+                .debug_struct("EditPost")
+                .field("post_id", post_id)
+                .field("text", text)
+                .finish(),
+            Intent::DeletePost(id) => f.debug_tuple("DeletePost").field(id).finish(),
+            Intent::Typing {
+                channel_id,
+                root_id,
+            } => f
+                .debug_struct("Typing")
+                .field("channel_id", channel_id)
+                .field("root_id", root_id)
+                .finish(),
+            Intent::LoadCustomEmoji => f.write_str("LoadCustomEmoji"),
         }
     }
 }
@@ -110,6 +158,16 @@ pub enum Output {
         text: String,
         error: String,
         root_id: Option<String>,
+    },
+    /// An edit was saved.
+    EditOk {
+        post_id: String,
+    },
+    /// An edit was refused; `text` is what the user tried to save.
+    EditFailed {
+        post_id: String,
+        text: String,
+        error: String,
     },
 }
 
