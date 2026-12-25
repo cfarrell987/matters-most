@@ -1,3 +1,4 @@
+pub mod emoji;
 mod engine;
 mod events;
 mod heap;

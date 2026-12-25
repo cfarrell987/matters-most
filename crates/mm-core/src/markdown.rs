@@ -714,7 +714,7 @@ fn emoji_at(rest: &str, ctx: &ParseContext) -> Found {
             }),
         ));
     }
-    let glyph = emojis::get_by_shortcode(&name)?.as_str();
+    let glyph = crate::emoji::glyph(&name)?;
     Some((
         len,
         glyph.to_owned(),

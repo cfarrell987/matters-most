@@ -7,7 +7,6 @@ publish.workspace = true
 [dependencies]
 mm-api.workspace = true
 mm-core.workspace = true
-emojis.workspace = true
 iced = { workspace = true, features = ["image-without-codecs"] }
 opener.workspace = true
 bytes.workspace = true

@@ -176,6 +176,27 @@ fn emoji_lookup_order() {
 }
 
 #[test]
+fn emoji_uses_mattermost_names_and_aliases() {
+    for (name, glyph) in [
+        ("+1", "👍"),
+        ("thumbsup", "👍"),
+        ("smiling_face_with_3_hearts", "🥰"),
+        ("flag-us", "🇺🇸"),
+        ("+1_dark_skin_tone", "👍🏿"),
+    ] {
+        let b = parse(&format!(":{name}:"));
+        assert_eq!(
+            para(&b)[0].kind,
+            InlineKind::Emoji(EmojiRef::Unicode(glyph.into())),
+            "{name}"
+        );
+    }
+    // A CLDR name Mattermost does not use stays text, as the webapp shows it.
+    let b = parse(":smiling_face_with_three_hearts:");
+    assert_eq!(kinds(para(&b)), vec![&InlineKind::Plain]);
+}
+
+#[test]
 fn nothing_converted_in_code() {
     let b = parse("`@a :smile: https://x.io`");
     let i = para(&b);
