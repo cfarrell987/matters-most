@@ -69,9 +69,7 @@ fn wanted_media<'a>(
     post: &'a PostItem,
     media: &'a HashMap<MediaKey, MediaState>,
 ) -> impl Iterator<Item = &'a MediaKey> {
-    post.body
-        .media
-        .iter()
+    post.media()
         .filter(|k| matches!(media.get(*k), None | Some(MediaState::Ready(_))))
 }
 

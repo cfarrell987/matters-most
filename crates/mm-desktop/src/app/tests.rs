@@ -461,6 +461,7 @@ fn view_with_media(keys: &[MediaKey], media: Vec<(MediaKey, MediaState)>) -> Vie
             can_edit: false,
             can_delete: false,
             reply_count: 0,
+            reaction_media: Vec::new(),
         }],
         media: Arc::new(media.into_iter().collect()),
         ..logged_in_view()

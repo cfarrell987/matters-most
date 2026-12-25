@@ -16,7 +16,7 @@ use crate::store::Store;
 mod interactions;
 mod threads;
 pub use interactions::{ReactionChip, reacted_by, typing_line};
-use interactions::{body_with_chip_media, channel_typing, post_actions, reaction_chips};
+use interactions::{channel_typing, post_actions, reaction_chips, reaction_media};
 pub use threads::*;
 use threads::{reply_context, thread_pane, thread_summary, threads_entry, threads_view};
 
@@ -76,7 +76,7 @@ pub struct PostItem {
     /// Inline mode: what a reply answers.
     pub reply_to: Option<ReplyContext>,
     pub reactions: Vec<ReactionChip>,
-    /// The post has been edited (`edit_at > 0`).
+    pub reaction_media: Vec<MediaKey>,
     pub edited: bool,
     pub can_edit: bool,
     pub can_delete: bool,
@@ -222,12 +222,13 @@ pub(crate) fn post_item(store: &Store, p: &Post, continuation: bool) -> Option<P
         id: p.id.clone(),
         author: username(store, &p.user_id),
         create_at: p.create_at,
-        body: body_with_chip_media(Arc::clone(store.rich.get(&p.id)?), &reactions),
+        body: Arc::clone(store.rich.get(&p.id)?),
         continuation,
         is_system: p.kind.starts_with("system_"),
         root_id: p.root_id.clone(),
         thread: None,
         reply_to: None,
+        reaction_media: reaction_media(&reactions),
         reactions,
         edited: p.edit_at > 0,
         can_edit,

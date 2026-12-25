@@ -36,12 +36,12 @@ impl Height {
 /// between `old` and `new`: the post's images then take their real size.
 /// A key going from `Ready` to absent (evicted) does not count: a post is
 /// only shown again after re-fetching it, at the same size.
-fn became_ready(
-    keys: &[MediaKey],
+fn became_ready<'a>(
+    mut keys: impl Iterator<Item = &'a MediaKey>,
     old: &HashMap<MediaKey, MediaState>,
     new: &HashMap<MediaKey, MediaState>,
 ) -> bool {
-    keys.iter().any(|key| match (old.get(key), new.get(key)) {
+    keys.any(|key| match (old.get(key), new.get(key)) {
         (Some(MediaState::Ready(a)), Some(MediaState::Ready(b))) => {
             (a.width, a.height) != (b.width, b.height)
         }
@@ -159,18 +159,11 @@ impl ListState {
             if body_changed {
                 height.body = post.body.clone();
                 if visible {
-                    wanted.extend(
-                        post.body
-                            .media
-                            .iter()
-                            .filter(|k| !media.contains_key(*k))
-                            .cloned(),
-                    );
+                    wanted.extend(post.media().filter(|k| !media.contains_key(*k)).cloned());
                 } else {
                     height.stale = true;
                 }
-            } else if !visible && media_changed && became_ready(&post.body.media, old_media, media)
-            {
+            } else if !visible && media_changed && became_ready(post.media(), old_media, media) {
                 height.stale = true;
             }
         }

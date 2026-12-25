@@ -212,6 +212,7 @@ mod tests {
             can_edit: false,
             can_delete: false,
             reply_count: 0,
+            reaction_media: Vec::new(),
         };
         assert_eq!(thread_target(&root), "r");
         let reply = PostItem {

@@ -1,13 +1,12 @@
 //! The interaction parts of the view: reaction chips, post actions and
 //! typing lines.
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mm_api::Post;
 
-use super::username;
-use crate::rich::{MediaKey, RichPost};
+use super::{PostItem, username};
+use crate::rich::MediaKey;
 use crate::settings::ReplyMode;
 use crate::store::Store;
 
@@ -49,11 +48,11 @@ fn name_list(names: &[String]) -> String {
             let (last, head) = names.split_last().expect("non-empty");
             format!("{} and {last}", head.join(", "))
         }
-        _ => format!(
-            "{} and {} others",
-            names[..NAMED].join(", "),
-            names.len() - NAMED
-        ),
+        _ => {
+            let rest = names.len() - NAMED;
+            let noun = if rest == 1 { "other" } else { "others" };
+            format!("{} and {rest} {noun}", names[..NAMED].join(", "))
+        }
     }
 }
 
@@ -122,25 +121,16 @@ pub(super) fn reaction_chips(store: &Store, p: &Post) -> Vec<ReactionChip> {
         .collect()
 }
 
-/// The body with the custom reaction emoji added to its media keys, so the
-/// chips load through the same path as the rest of the post. Shared as is
-/// when there is nothing to add.
-pub(super) fn body_with_chip_media(body: Arc<RichPost>, chips: &[ReactionChip]) -> Arc<RichPost> {
-    let missing: Vec<&MediaKey> = chips
-        .iter()
-        .filter_map(|c| c.custom.as_ref())
-        .filter(|k| !body.media.contains(k))
-        .collect();
-    if missing.is_empty() {
-        return body;
+/// The custom reaction emoji keys, in chip order.
+pub(super) fn reaction_media(chips: &[ReactionChip]) -> Vec<MediaKey> {
+    chips.iter().filter_map(|c| c.custom.clone()).collect()
+}
+
+impl PostItem {
+    /// Every key the row can show: the body's, then the reaction chips'.
+    pub fn media(&self) -> impl Iterator<Item = &MediaKey> {
+        self.body.media.iter().chain(&self.reaction_media)
     }
-    let mut rich = (*body).clone();
-    for key in missing {
-        if !rich.media.contains(key) {
-            rich.media.push(key.clone());
-        }
-    }
-    Arc::new(rich)
 }
 
 /// Display names of who is typing, dropping ids with no loaded user.
@@ -186,6 +176,8 @@ pub(super) fn post_actions(store: &Store, p: &Post) -> (bool, bool, i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use mm_api::{CustomEmoji, Reaction, User};
 
     use super::*;
@@ -293,6 +285,11 @@ mod tests {
             reacted_by(&names, "tada"),
             "You, alice, bob and 2 others reacted with :tada:"
         );
+        let four = strs(&["You", "alice", "bob", "carol"]);
+        assert_eq!(
+            reacted_by(&four, "tada"),
+            "You, alice, bob and 1 other reacted with :tada:"
+        );
         assert_eq!(reacted_by(&strs(&["You"]), "x"), "You reacted with :x:");
     }
 
@@ -333,7 +330,7 @@ mod tests {
         assert_eq!(line(3).unwrap(), "alice, bob and carol are typing…");
         assert_eq!(
             line(4).unwrap(),
-            "alice, bob, carol and 1 others are typing…"
+            "alice, bob, carol and 1 other are typing…"
         );
         assert_eq!(
             line(5).unwrap(),
@@ -425,15 +422,16 @@ mod tests {
             name: "partyparrot".into(),
         }];
         s.upsert_post(p);
-        let media = &view(&s).posts[0].body.media;
+        let v = view(&s);
+        let item = &v.posts[0];
+        let keys: Vec<&MediaKey> = item.media().collect();
         assert_eq!(
-            *media,
+            keys,
             [
-                MediaKey::External("https://e.com/i.png".into()),
-                MediaKey::Emoji("e1".into())
+                &MediaKey::External("https://e.com/i.png".into()),
+                &MediaKey::Emoji("e1".into())
             ]
         );
-        // The stored body is untouched.
-        assert_eq!(s.rich["p"].media.len(), 1);
+        assert!(Arc::ptr_eq(&item.body, &s.rich["p"]));
     }
 }

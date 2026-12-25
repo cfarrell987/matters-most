@@ -184,6 +184,7 @@ fn post_body_builds_every_block_kind() {
         can_edit: false,
         can_delete: false,
         reply_count: 0,
+        reaction_media: Vec::new(),
     };
     let vm = mm_core::ViewModel {
         session: mm_core::SessionState::Starting,
