@@ -361,5 +361,27 @@ pub fn mentions_me(text: &str, keys: &[MentionKey]) -> bool {
     })
 }
 
+impl Store {
+    /// A profile changed: mine replaces `me` (with its notify props); anyone
+    /// loaded is replaced in `users`.
+    pub fn apply_user_updated(&mut self, user: User) {
+        if self.me.as_ref().is_some_and(|me| me.id == user.id) {
+            self.me = Some(user.clone());
+        }
+        if let Some(slot) = self.users.get_mut(&user.id) {
+            *slot = user;
+        }
+    }
+
+    /// My membership changed: only its notify props are taken, so the
+    /// counts stay under the unread rules.
+    pub fn apply_member_updated(&mut self, member: ChannelMember) {
+        let mine = self.me.as_ref().is_some_and(|me| me.id == member.user_id);
+        if let (true, Some(slot)) = (mine, self.members.get_mut(&member.channel_id)) {
+            slot.notify_props = member.notify_props;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

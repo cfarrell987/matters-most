@@ -477,6 +477,8 @@ impl App {
                     e.saving = false;
                 }
             }
+            // Shown from Plan 5 Task 4.
+            Message::Engine(Output::Notify(_)) => {}
             Message::LoginServer(s) => self.login.server = s,
             Message::LoginUser(s) => self.login.login_id = s,
             Message::LoginPassword(s) => self.login.password = s,

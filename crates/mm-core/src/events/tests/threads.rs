@@ -90,7 +90,7 @@ fn reply_to_open_thread_while_focused_marks_it_read() {
         root_id: "r1".into(),
         ..post(id, "c2", user)
     };
-    let fx = apply_event(&mut s, posted(reply("p1", "bob"), "t1"));
+    let fx = no_notify(apply_event(&mut s, posted(reply("p1", "bob"), "t1")));
     assert_eq!(
         fx,
         [
@@ -99,7 +99,7 @@ fn reply_to_open_thread_while_focused_marks_it_read() {
         ]
     );
     // My own reply, a reply elsewhere, or an unfocused window: no.
-    let fx = apply_event(&mut s, posted(reply("p2", "me"), "t1"));
+    let fx = no_notify(apply_event(&mut s, posted(reply("p2", "me"), "t1")));
     assert_eq!(fx, [Effect::FetchMissingUsers]);
     let other = Post {
         root_id: "r9".into(),
@@ -110,7 +110,7 @@ fn reply_to_open_thread_while_focused_marks_it_read() {
         [Effect::FetchMissingUsers]
     );
     s.focused = false;
-    let fx = apply_event(&mut s, posted(reply("p4", "bob"), "t1"));
+    let fx = no_notify(apply_event(&mut s, posted(reply("p4", "bob"), "t1")));
     assert_eq!(fx, [Effect::FetchMissingUsers]);
 }
 

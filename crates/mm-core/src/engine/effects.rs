@@ -180,6 +180,19 @@ impl Engine {
             Effect::MarkThreadRead(id) => self.mark_thread_read(client, &id).await,
             Effect::RefreshThreadTotals => self.refresh_thread_totals(client).await,
             Effect::FetchThread(id) => self.fetch_thread(client, &id).await,
+            Effect::Notify(notice) => {
+                self.notify(notice);
+                Ok(false)
+            }
+            Effect::NotifyUnloaded {
+                post,
+                mentions,
+                meta,
+                team_id,
+            } => {
+                self.notify_unloaded(client, &post, &mentions, &meta, &team_id)
+                    .await
+            }
         }
     }
 
@@ -332,8 +345,11 @@ impl Engine {
         ids
     }
 
+    /// Polls DM partners' presence and my own status (DND silences
+    /// notifications).
     pub(super) async fn poll_presence(&mut self, client: &Client) -> Result<(), ApiError> {
-        let ids = self.dm_partners();
+        let mut ids = self.dm_partners();
+        ids.extend(self.store.me.as_ref().map(|me| me.id.clone()));
         if ids.is_empty() {
             return Ok(());
         }

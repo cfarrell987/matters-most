@@ -6,6 +6,7 @@ mod effects;
 mod intents;
 mod interactions;
 mod media;
+mod notify;
 mod session;
 mod threads;
 
@@ -185,6 +186,7 @@ struct Engine {
     thread_reads: threads::HeldReads,
     media: media::Media,
     interactions: interactions::Interactions,
+    notified: notify::Notified,
 }
 
 /// Waits for the next WebSocket event, or forever when there is no socket.
@@ -258,6 +260,7 @@ impl Engine {
             presence_at: None,
             media: media::Media::new(),
             interactions: Default::default(),
+            notified: Default::default(),
         }
     }
 
@@ -406,6 +409,11 @@ impl Engine {
                 root_id,
             } => self.typing(channel_id, root_id).await,
             Intent::LoadCustomEmoji => self.load_custom_emoji().await,
+            Intent::OpenNotice {
+                channel_id,
+                team_id,
+                root_id,
+            } => self.open_notice(channel_id, team_id, root_id).await,
         }
     }
 
