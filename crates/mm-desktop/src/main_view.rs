@@ -21,6 +21,7 @@ use mm_core::{
 
 use crate::app::Message;
 use crate::emoji_picker::{self, Picker};
+use crate::post_edit::{self, RowState};
 use crate::reactions_view::{action_bar, chips, edited_marker};
 use crate::rich_view::{ImageHandles, post_body};
 use crate::thread_view::{self, mode_caption, reply_label, summary_text};
@@ -201,6 +202,8 @@ pub struct Screen<'a> {
     pub thread_list: Measured<'a>,
     /// The open emoji picker, drawn over the list it came from.
     pub picker: Option<&'a Picker>,
+    /// The open editor and delete confirmation.
+    pub edit: RowState<'a>,
 }
 
 pub fn view(screen: Screen<'_>) -> Element<'_, Message> {
@@ -489,7 +492,7 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
     let header = container(text(label).size(18).font(bold())).padding(10);
 
     let rows = virtual_rows(&vm.posts, 0, screen.list, &CHANNEL_LIST, |post| {
-        post_row(post, vm, images, theme, true)
+        post_row(post, vm, images, theme, screen.edit, true)
     });
     let posts = column(rows).spacing(ROW_SPACING).padding(10).width(Fill);
     let list = scrollable(posts)
@@ -515,7 +518,8 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
         header,
         rule::horizontal(1),
         list,
-        container(compose).padding(10)
+        container(compose).padding(10),
+        post_edit::typing_slot(vm.typing.as_deref())
     ]
     .width(Fill)
     .height(Fill);
@@ -607,6 +611,7 @@ pub fn post_row<'a>(
     vm: &'a ViewModel,
     images: &'a ImageHandles,
     theme: &'a Theme,
+    edit: RowState<'a>,
     in_channel: bool,
 ) -> Element<'a, Message> {
     let body: Element<'a, Message> = if post.is_system {
@@ -617,9 +622,12 @@ pub fn post_row<'a>(
                 ..Font::DEFAULT
             })
             .into()
+    } else if let Some(e) = edit.editing.filter(|e| e.post_id == post.id) {
+        post_edit::editor(e)
     } else {
         post_body(post, vm, images, theme)
     };
+    let editing = edit.editing.is_some_and(|e| e.post_id == post.id);
     let mut col = column![].spacing(2).width(Fill);
     if !post.continuation {
         let author = text(&post.author).font(bold());
@@ -631,13 +639,16 @@ pub fn post_row<'a>(
     }
     col = col
         .push(body)
-        .extend(post.edited.then(edited_marker))
+        .extend((post.edited && !editing).then(edited_marker))
         .extend(chips(post, images));
     if in_channel {
         col = col.extend(post.thread.as_ref().map(|s| summary_line(post, s)));
     }
-    if post.is_system {
+    if post.is_system || editing {
         return col.into();
+    }
+    if edit.deleting == Some(post.id.as_str()) {
+        return col.push(post_edit::delete_confirm(post.reply_count)).into();
     }
     let bar = action_bar(post, vm, images, in_channel);
     hover(col, container(bar).width(Fill).align_x(Right))

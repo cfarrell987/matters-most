@@ -91,7 +91,8 @@ pub fn chips<'a>(post: &'a PostItem, images: &ImageHandles) -> Option<Element<'a
 }
 
 /// The buttons shown while a post is hovered: the quick reactions, the
-/// picker and, in the channel list (`in_channel`), Reply.
+/// picker, in the channel list (`in_channel`) Reply, and Edit and Delete
+/// where allowed.
 pub fn action_bar<'a>(
     post: &'a PostItem,
     vm: &'a ViewModel,
@@ -125,6 +126,18 @@ pub fn action_bar<'a>(
         bar = bar.push(small(
             text("Reply").size(12).into(),
             Message::OpenThread(thread_target(post).to_string()),
+        ));
+    }
+    if post.can_edit {
+        bar = bar.push(small(
+            text("Edit").size(12).into(),
+            Message::EditClicked(post.id.clone()),
+        ));
+    }
+    if post.can_delete {
+        bar = bar.push(small(
+            text("Delete").size(12).into(),
+            Message::DeleteClicked(post.id.clone()),
         ));
     }
     bar

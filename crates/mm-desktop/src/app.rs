@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
+use crate::post_edit::{self, Editing, SaveOutcome};
 use crate::reactions_view::quick_media;
 use crate::rich_view::{ImageHandles, safe_link};
 use crate::thread_view;
@@ -66,6 +67,10 @@ pub struct App {
     picker: Option<Picker>,
     /// `LoadCustomEmoji` was sent for a recent emoji that needs it.
     custom_emoji_asked: bool,
+    /// The open inline editor (at most one).
+    editing: Option<Editing>,
+    /// The post whose delete confirmation is open.
+    deleting: Option<String>,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -192,6 +197,15 @@ pub enum Message {
     PickerChose(String),
     /// The picker's backdrop or Escape.
     ClosePicker,
+    /// A row's Edit button.
+    EditClicked(String),
+    EditAction(iced::widget::text_editor::Action),
+    EditSave,
+    EditCancel,
+    /// A row's Delete button.
+    DeleteClicked(String),
+    DeleteConfirm,
+    DeleteCancel,
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -294,6 +308,13 @@ impl fmt::Debug for Message {
             Message::PickerTab(t) => f.debug_tuple("PickerTab").field(t).finish(),
             Message::PickerChose(s) => f.debug_tuple("PickerChose").field(s).finish(),
             Message::ClosePicker => f.write_str("ClosePicker"),
+            Message::EditClicked(s) => f.debug_tuple("EditClicked").field(s).finish(),
+            Message::EditAction(a) => f.debug_tuple("EditAction").field(a).finish(),
+            Message::EditSave => f.write_str("EditSave"),
+            Message::EditCancel => f.write_str("EditCancel"),
+            Message::DeleteClicked(s) => f.debug_tuple("DeleteClicked").field(s).finish(),
+            Message::DeleteConfirm => f.write_str("DeleteConfirm"),
+            Message::DeleteCancel => f.write_str("DeleteCancel"),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -356,6 +377,8 @@ impl App {
             open_url: open_in_browser,
             scale: None,
             picker: None,
+            editing: None,
+            deleting: None,
             custom_emoji_asked: false,
         }
     }
@@ -424,8 +447,22 @@ impl App {
                     self.draft = text;
                 }
             }
-            // The inline editor that handles these comes with its UI.
-            Message::Engine(Output::EditOk { .. } | Output::EditFailed { .. }) => {}
+            Message::Engine(Output::EditOk { post_id }) => {
+                if self.editing.as_ref().is_some_and(|e| e.post_id == post_id) {
+                    self.editing = None;
+                }
+            }
+            Message::Engine(Output::EditFailed {
+                post_id,
+                text,
+                error,
+            }) => {
+                if let Some(e) = self.editing.as_mut().filter(|e| e.post_id == post_id) {
+                    e.content = iced::widget::text_editor::Content::with_text(&text);
+                    e.error = Some(error);
+                    e.saving = false;
+                }
+            }
             Message::LoginServer(s) => self.login.server = s,
             Message::LoginUser(s) => self.login.login_id = s,
             Message::LoginPassword(s) => self.login.password = s,
@@ -440,7 +477,17 @@ impl App {
                     self.focused = focused;
                 }
             }
-            Message::DraftChanged(s) => self.draft = s,
+            Message::DraftChanged(s) => {
+                if !s.is_empty()
+                    && let Some(channel_id) = self.view.open_channel.clone()
+                {
+                    self.send(Intent::Typing {
+                        channel_id,
+                        root_id: None,
+                    });
+                }
+                self.draft = s;
+            }
             Message::DraftSubmit => self.submit_draft(),
             Message::ScrolledToTop => {
                 if !self.load_older_pending {
@@ -532,6 +579,12 @@ impl App {
             }
             Message::ThreadDraftChanged(s) => {
                 if let Some(pane) = &self.view.thread_pane {
+                    if let (false, Some(channel_id)) = (s.is_empty(), pane.channel_id.clone()) {
+                        self.send(Intent::Typing {
+                            channel_id,
+                            root_id: Some(pane.root_id.clone()),
+                        });
+                    }
                     if s.is_empty() {
                         self.thread_drafts.remove(&pane.root_id);
                     } else {
@@ -579,9 +632,57 @@ impl App {
                 }
             }
             Message::ClosePicker => self.picker = None,
+            Message::EditClicked(post_id) => return self.open_editor(post_id),
+            Message::EditAction(action) => {
+                if let Some(e) = self.editing.as_mut().filter(|e| !e.saving) {
+                    e.content.perform(action);
+                }
+            }
+            Message::EditSave => self.save_edit(),
+            Message::EditCancel => self.editing = None,
+            Message::DeleteClicked(post_id) => {
+                self.editing = None;
+                self.deleting = Some(post_id);
+            }
+            Message::DeleteConfirm => {
+                if let Some(post_id) = self.deleting.take() {
+                    self.send(Intent::DeletePost(post_id));
+                }
+            }
+            Message::DeleteCancel => self.deleting = None,
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    /// Opens the editor on a loaded post, closing any other editor and
+    /// delete confirmation.
+    fn open_editor(&mut self, post_id: String) -> Task<Message> {
+        let both = list_posts(&self.view, false).chain(list_posts(&self.view, true));
+        let Some(post) = both.into_iter().find(|p| p.id == post_id) else {
+            return Task::none();
+        };
+        self.editing = Some(Editing::new(post_id, &post.message));
+        self.deleting = None;
+        iced::widget::operation::focus(post_edit::EDITOR_ID)
+    }
+
+    fn save_edit(&mut self) {
+        let Some(e) = self.editing.as_mut().filter(|e| !e.saving) else {
+            return;
+        };
+        match post_edit::save_outcome(&e.original, &e.content.text()) {
+            SaveOutcome::Unchanged => self.editing = None,
+            SaveOutcome::Empty => {
+                self.deleting = self.editing.take().map(|e| e.post_id);
+            }
+            SaveOutcome::Send(text) => {
+                e.saving = true;
+                e.error = None;
+                let post_id = e.post_id.clone();
+                self.send(Intent::EditPost { post_id, text });
+            }
+        }
     }
 
     pub fn picker_open(&self) -> bool {
@@ -716,6 +817,8 @@ impl App {
         }
         if was_in && !is_in {
             self.picker = None;
+            self.editing = None;
+            self.deleting = None;
             self.custom_emoji_asked = false;
             self.draft.clear();
             self.in_flight = None;
@@ -726,6 +829,8 @@ impl App {
         if old.open_channel != new.open_channel {
             self.send_error = None;
             self.picker = None;
+            self.editing = None;
+            self.deleting = None;
         }
         let new = self.view.clone();
         let mut wanted = Vec::new();
@@ -880,6 +985,10 @@ impl App {
                 list: self.list.measured(),
                 thread_list: self.thread_list.measured(),
                 picker: self.picker.as_ref(),
+                edit: post_edit::RowState {
+                    editing: self.editing.as_ref(),
+                    deleting: self.deleting.as_deref(),
+                },
             }),
         }
     }

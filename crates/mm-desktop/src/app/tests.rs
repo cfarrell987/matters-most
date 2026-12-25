@@ -35,6 +35,7 @@ fn app_with(view: ViewModel) -> (App, UnboundedReceiver<Intent>) {
 fn draft_kept_until_send_ok() {
     let (mut app, mut rx) = app_with(logged_in_view());
     let _ = app.update(Message::DraftChanged("hello".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::DraftSubmit);
 
     match rx.try_recv() {
@@ -84,6 +85,7 @@ fn send_failed_restores_text_into_empty_draft() {
 fn blank_draft_does_not_send() {
     let (mut app, mut rx) = app_with(logged_in_view());
     let _ = app.update(Message::DraftChanged("   \n ".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::DraftSubmit);
     assert!(rx.try_recv().is_err());
     assert_eq!(app.in_flight, None);
@@ -461,6 +463,7 @@ fn view_with_media(keys: &[MediaKey], media: Vec<(MediaKey, MediaState)>) -> Vie
             can_edit: false,
             can_delete: false,
             reply_count: 0,
+            message: String::new(),
             reaction_media: Vec::new(),
         }],
         media: Arc::new(media.into_iter().collect()),
@@ -948,6 +951,7 @@ fn reply_submit_sends_send_with_root() {
     let (mut app, mut rx) = app_with(with_pane(logged_in_view(), "r1"));
     let _ = app.update(Message::DraftChanged("channel text".into()));
     let _ = app.update(Message::ThreadDraftChanged("hi".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::SubmitReply);
     match rx.try_recv() {
         Ok(Intent::Send {
@@ -982,6 +986,7 @@ fn reply_submit_sends_send_with_root() {
 fn blank_reply_does_not_send() {
     let (mut app, mut rx) = app_with(with_pane(logged_in_view(), "r1"));
     let _ = app.update(Message::ThreadDraftChanged("  \n ".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::SubmitReply);
     assert!(rx.try_recv().is_err());
     assert!(app.thread_in_flight.is_none());
@@ -1375,5 +1380,191 @@ fn unknown_quick_reaction_loads_custom_emoji_once() {
     assert!(matches!(rx.try_recv(), Ok(Intent::LoadCustomEmoji)));
     let view = with(&["blobwave", "+1"], &app);
     let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(rx.try_recv().is_err());
+}
+
+fn post_item(id: &str, message: &str) -> PostItem {
+    PostItem {
+        id: id.into(),
+        author: "me".into(),
+        create_at: 0,
+        body: Arc::new(mm_core::rich_post(&Default::default())),
+        continuation: false,
+        is_system: false,
+        root_id: String::new(),
+        thread: None,
+        reply_to: None,
+        reactions: Vec::new(),
+        edited: false,
+        can_edit: true,
+        can_delete: true,
+        reply_count: 0,
+        message: message.into(),
+        reaction_media: Vec::new(),
+    }
+}
+
+fn app_with_posts() -> (App, UnboundedReceiver<Intent>) {
+    app_with(ViewModel {
+        posts: vec![post_item("p1", "hello"), post_item("p2", "world")],
+        ..logged_in_view()
+    })
+}
+
+#[test]
+fn edit_clicked_opens_editor_with_message() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    let e = app.editing.as_ref().expect("editor open");
+    assert_eq!(e.post_id, "p1");
+    assert_eq!(e.original, "hello");
+    assert_eq!(e.content.text().trim_end(), "hello");
+}
+
+#[test]
+fn only_one_editor_open() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    let _ = app.update(Message::EditClicked("p2".into()));
+    assert_eq!(app.editing.as_ref().unwrap().post_id, "p2");
+    // Delete confirmation on another post closes the editor.
+    let _ = app.update(Message::DeleteClicked("p1".into()));
+    assert!(app.editing.is_none());
+    assert_eq!(app.deleting.as_deref(), Some("p1"));
+}
+
+#[test]
+fn edit_save_unchanged_closes_without_intent() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    let _ = app.update(Message::EditSave);
+    assert!(app.editing.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+fn type_into_editor(app: &mut App, text: &str) {
+    use iced::widget::text_editor::{Action, Edit};
+    let _ = app.update(Message::EditAction(Action::SelectAll));
+    let _ = app.update(Message::EditAction(Action::Edit(Edit::Delete)));
+    for c in text.chars() {
+        let _ = app.update(Message::EditAction(Action::Edit(Edit::Insert(c))));
+    }
+}
+
+#[test]
+fn edit_save_sends_edit_post() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    type_into_editor(&mut app, "bye");
+    let _ = app.update(Message::EditSave);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::EditPost { post_id, text }) if post_id == "p1" && text == "bye"
+    ));
+    assert!(app.editing.as_ref().unwrap().saving);
+}
+
+#[test]
+fn edit_save_empty_opens_delete_confirm() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    type_into_editor(&mut app, "  ");
+    let _ = app.update(Message::EditSave);
+    assert!(app.editing.is_none());
+    assert_eq!(app.deleting.as_deref(), Some("p1"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn edit_failed_keeps_text_and_shows_error() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    type_into_editor(&mut app, "bye");
+    let _ = app.update(Message::EditSave);
+    let _ = app.update(Message::Engine(Output::EditFailed {
+        post_id: "p1".into(),
+        text: "bye".into(),
+        error: "too old".into(),
+    }));
+    let e = app.editing.as_ref().expect("still open");
+    assert_eq!(e.error.as_deref(), Some("too old"));
+    assert!(!e.saving);
+    assert_eq!(e.content.text().trim_end(), "bye");
+}
+
+#[test]
+fn edit_ok_closes_editor() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked("p1".into()));
+    let _ = app.update(Message::Engine(Output::EditOk {
+        post_id: "p2".into(),
+    }));
+    assert!(app.editing.is_some());
+    let _ = app.update(Message::Engine(Output::EditOk {
+        post_id: "p1".into(),
+    }));
+    assert!(app.editing.is_none());
+}
+
+#[test]
+fn delete_confirm_sends_delete_post() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::DeleteClicked("p2".into()));
+    let _ = app.update(Message::DeleteConfirm);
+    assert!(matches!(rx.try_recv(), Ok(Intent::DeletePost(id)) if id == "p2"));
+    assert!(app.deleting.is_none());
+    let _ = app.update(Message::DeleteClicked("p2".into()));
+    let _ = app.update(Message::DeleteCancel);
+    assert!(app.deleting.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn delete_prompt_counts_replies() {
+    assert_eq!(
+        post_edit::delete_prompt(3),
+        "Delete this message and its 3 replies?"
+    );
+    assert_eq!(
+        post_edit::delete_prompt(1),
+        "Delete this message and its 1 reply?"
+    );
+    assert_eq!(post_edit::delete_prompt(0), "Delete this message?");
+}
+
+#[test]
+fn draft_change_sends_typing_only_when_non_empty() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::DraftChanged("h".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::Typing { channel_id, root_id: None }) if channel_id == "c1"
+    ));
+    let _ = app.update(Message::DraftChanged(String::new()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn thread_draft_change_sends_typing_with_root() {
+    let pane = mm_core::ThreadPane {
+        root_id: "r1".into(),
+        channel_id: Some("c1".into()),
+        channel_label: String::new(),
+        root: None,
+        replies: Vec::new(),
+        loading: false,
+        following: None,
+        typing: None,
+    };
+    let (mut app, mut rx) = app_with(ViewModel {
+        thread_pane: Some(pane),
+        ..logged_in_view()
+    });
+    let _ = app.update(Message::ThreadDraftChanged("x".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::Typing { channel_id, root_id: Some(r) }) if channel_id == "c1" && r == "r1"
+    ));
+    let _ = app.update(Message::ThreadDraftChanged(String::new()));
     assert!(rx.try_recv().is_err());
 }

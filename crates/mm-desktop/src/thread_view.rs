@@ -11,6 +11,7 @@ use mm_core::{ModeScope, PostItem, ReplyContext, ThreadPane, ThreadSummary};
 use crate::app::Message;
 use crate::emoji_picker;
 use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, post_row, virtual_rows};
+use crate::post_edit;
 
 pub const PANE_WIDTH: f32 = 400.0;
 /// The pane with its divider: what it takes from the channel list.
@@ -102,7 +103,11 @@ fn divider<'a>(label: String) -> Element<'a, Message> {
 
 pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Message> {
     let Screen {
-        vm, images, theme, ..
+        vm,
+        images,
+        theme,
+        edit,
+        ..
     } = *screen;
     let (label, follow) = follow_button(pane.following);
     let follow = button(text(label).size(13))
@@ -126,7 +131,7 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
     )
     .padding(10);
 
-    let row = |post| post_row(post, vm, images, theme, false);
+    let row = |post| post_row(post, vm, images, theme, edit, false);
     let root = pane.root.as_slice();
     let mut items = virtual_rows(root, 0, screen.thread_list, &THREAD_LIST, row);
     items.push(divider(if pane.loading {
@@ -157,7 +162,8 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
         header,
         rule::horizontal(1),
         list,
-        container(compose).padding(10)
+        container(compose).padding(10),
+        post_edit::typing_slot(pane.typing.as_deref())
     ]
     .width(Length::Fixed(PANE_WIDTH))
     .height(Fill);
@@ -221,6 +227,7 @@ mod tests {
             can_edit: false,
             can_delete: false,
             reply_count: 0,
+            message: String::new(),
             reaction_media: Vec::new(),
         };
         assert_eq!(thread_target(&root), "r");

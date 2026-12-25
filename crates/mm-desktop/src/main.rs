@@ -3,6 +3,7 @@ mod bridge;
 mod emoji_picker;
 mod login;
 mod main_view;
+mod post_edit;
 mod reactions_view;
 mod rich_view;
 mod thread_view;
