@@ -151,6 +151,26 @@ Not yet run: the first-frame theme check under both OS schemes, and a throttled-
 
 Not run: the account-scoped toggle under `default_on` (engine tests cover the preference write), and Collapsed mode on a server with CRT `disabled`.
 
+## Plan 4b smoke results
+
+2026-12-25, release builds at c549926 and 9210978, alice against the 11.4 test server, driven with xdotool. admin acted through REST; the official app was signed in as alice.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| Chips: count, own reaction highlighted, tooltip names | PASS | |
+| Clicking a chip toggles your reaction; a quick reaction adds one | PASS | |
+| Picker: search focused, "heart" search, pick adds a chip and updates the quick set | PASS | |
+| Opening and closing the picker keeps the list's scroll position | PASS after fix 9210978 | Before the fix, opening it jumped the list to the newest post |
+| Edit your own post: Shift+Enter adds a line, Enter saves, "(edited)" shows | PASS | |
+| Delete your own post or reply through the inline confirmation | PASS | The server returns 404 afterwards; the thread count drops from 2 to 1 |
+| admin's edit arrives live with "(edited)"; reactions and images are kept | PASS | |
+| admin's delete removes the post live | PASS | This was broken before Plan 4b: `post_deleted` carries `delete_at: 0` |
+| admin typing: the line shows under the composer, clears when admin posts, expires after 5 s | PASS | In the channel, and in the thread pane in Collapsed mode (not shown in the channel there) |
+| alice's typing reaches admin's WebSocket, throttled | PASS | 2 `typing` events in about 8 s of continuous typing |
+| Recent emoji shared with the official app | PASS | After a reaction in the official app, alice's `recent_emojis` preference holds our two plus its `grinning` |
+
+Picker names: of the 1,870 non-skin-tone emoji in the `emojis` crate, the server rejects every shortcode for 160 (mostly emoji from Unicode 12 and later, plus a few names that differ from Mattermost's). Picking one of those shows "Couldn't add the reaction". The fix is to ship Mattermost's own system-emoji name table.
+
 ## Baseline: official desktop app vs matters-most
 
 2026-12-24. matters-most at 5644f82 (release). Official Mattermost Desktop v6.3.2 (Electron 43), built from source and run isolated from the owner's own install: fake HOME and XDG folders, its own `--dataDir`, basic password store, autostart off (`~/dev/mm-baseline/run-baseline.sh`).
@@ -190,6 +210,21 @@ Release build 37b0507, in Collapsed mode, the same as the official app on this s
 | Open, scroll and close a 34-reply thread: PSS, CPU | 147.5 MB, 0.1 s | 645.4 MB, 0.9 s | 4.4× less memory, 9× less CPU |
 
 Threads added about 2 MB at the end of the run: 145.1 MB before the thread scenario, 147.5 MB after. The other rows are within run-to-run noise of the earlier baseline.
+
+### Re-run after Plan 4b (interactions), matters-most only
+
+Release build 9210978, Collapsed mode, same scenarios. The official app was not re-run; compare with its Plan 4a numbers above.
+
+| Scenario | matters-most after 4b | matters-most after 4a |
+|----------|-----------------------|-----------------------|
+| Startup: window shown / visually complete | 0.12 s / 0.35 s | 0.13 s / 0.17 s |
+| Idle 2 min: PSS, CPU | 77.4 MB, 0.0 s | 71.5 MB, 0.0 s |
+| Scroll Test (1,000 posts): PSS, CPU | 85.3 MB, 4.1 s | 81.1 MB, 3.7 s |
+| Image Test (80 images): PSS, CPU | 110.5 MB (peak 119.0), 1.6 s | 107.7 MB (peak 121.7), 2.4 s |
+| Switch through 5 channels: PSS, CPU | 157.9 MB, 0.4 s | 145.1 MB, 0.2 s |
+| Open, scroll and close a 34-reply thread: PSS, CPU | 157.9 MB, 0.1 s | 147.5 MB, 0.1 s |
+
+Reactions, edit, delete and typing added about 4–13 MB, depending on the scenario. Some of that comes from the emoji picker's glyph data and from more posts on the test server since the 4a run. Against the official app's 4a numbers, matters-most still uses 4.1× (channel switch) to 6.6× (idle) less memory.
 
 ## RSS baseline
 
