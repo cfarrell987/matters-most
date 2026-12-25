@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
-use crate::post_edit::{self, Editing, SaveOutcome};
+use crate::post_edit::{self, Deleting, Editing, SaveOutcome};
 use crate::reactions_view::quick_media;
 use crate::rich_view::{ImageHandles, safe_link};
 use crate::thread_view;
@@ -70,7 +70,7 @@ pub struct App {
     /// The open inline editor (at most one).
     editing: Option<Editing>,
     /// The post whose delete confirmation is open.
-    deleting: Option<String>,
+    deleting: Option<Deleting>,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -198,12 +198,18 @@ pub enum Message {
     /// The picker's backdrop or Escape.
     ClosePicker,
     /// A row's Edit button.
-    EditClicked(String),
+    EditClicked {
+        post_id: String,
+        in_pane: bool,
+    },
     EditAction(iced::widget::text_editor::Action),
     EditSave,
     EditCancel,
     /// A row's Delete button.
-    DeleteClicked(String),
+    DeleteClicked {
+        post_id: String,
+        in_pane: bool,
+    },
     DeleteConfirm,
     DeleteCancel,
     /// A scroll that needs no action (`on_scroll` must always yield a message).
@@ -308,11 +314,19 @@ impl fmt::Debug for Message {
             Message::PickerTab(t) => f.debug_tuple("PickerTab").field(t).finish(),
             Message::PickerChose(s) => f.debug_tuple("PickerChose").field(s).finish(),
             Message::ClosePicker => f.write_str("ClosePicker"),
-            Message::EditClicked(s) => f.debug_tuple("EditClicked").field(s).finish(),
+            Message::EditClicked { post_id, in_pane } => f
+                .debug_struct("EditClicked")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
             Message::EditAction(a) => f.debug_tuple("EditAction").field(a).finish(),
             Message::EditSave => f.write_str("EditSave"),
             Message::EditCancel => f.write_str("EditCancel"),
-            Message::DeleteClicked(s) => f.debug_tuple("DeleteClicked").field(s).finish(),
+            Message::DeleteClicked { post_id, in_pane } => f
+                .debug_struct("DeleteClicked")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
             Message::DeleteConfirm => f.write_str("DeleteConfirm"),
             Message::DeleteCancel => f.write_str("DeleteCancel"),
             Message::Noop => f.write_str("Noop"),
@@ -632,7 +646,7 @@ impl App {
                 }
             }
             Message::ClosePicker => self.picker = None,
-            Message::EditClicked(post_id) => return self.open_editor(post_id),
+            Message::EditClicked { post_id, in_pane } => return self.open_editor(post_id, in_pane),
             Message::EditAction(action) => {
                 if let Some(e) = self.editing.as_mut().filter(|e| !e.saving) {
                     e.content.perform(action);
@@ -640,13 +654,13 @@ impl App {
             }
             Message::EditSave => self.save_edit(),
             Message::EditCancel => self.editing = None,
-            Message::DeleteClicked(post_id) => {
+            Message::DeleteClicked { post_id, in_pane } => {
                 self.editing = None;
-                self.deleting = Some(post_id);
+                self.deleting = Some(Deleting { post_id, in_pane });
             }
             Message::DeleteConfirm => {
-                if let Some(post_id) = self.deleting.take() {
-                    self.send(Intent::DeletePost(post_id));
+                if let Some(d) = self.deleting.take() {
+                    self.send(Intent::DeletePost(d.post_id));
                 }
             }
             Message::DeleteCancel => self.deleting = None,
@@ -657,14 +671,34 @@ impl App {
 
     /// Opens the editor on a loaded post, closing any other editor and
     /// delete confirmation.
-    fn open_editor(&mut self, post_id: String) -> Task<Message> {
-        let both = list_posts(&self.view, false).chain(list_posts(&self.view, true));
-        let Some(post) = both.into_iter().find(|p| p.id == post_id) else {
+    fn open_editor(&mut self, post_id: String, in_pane: bool) -> Task<Message> {
+        let Some(post) = list_posts(&self.view, in_pane).find(|p| p.id == post_id) else {
             return Task::none();
         };
-        self.editing = Some(Editing::new(post_id, &post.message));
+        self.editing = Some(Editing::new(post_id, in_pane, &post.body.source));
         self.deleting = None;
-        iced::widget::operation::focus(post_edit::EDITOR_ID)
+        iced::widget::operation::focus(post_edit::editor_id(in_pane))
+    }
+
+    /// Drops the editor and delete confirmation whose post is gone from
+    /// its list, or no longer allows the action (a pane closed or moved to
+    /// another root takes its posts with it).
+    fn prune_edit_state(&mut self) {
+        let allowed = |vm: &ViewModel, id: &str, in_pane: bool, edit: bool| {
+            list_posts(vm, in_pane)
+                .find(|p| p.id == id)
+                .is_some_and(|p| if edit { p.can_edit } else { p.can_delete })
+        };
+        if let Some(e) = &self.editing
+            && !allowed(&self.view, &e.post_id, e.in_pane, true)
+        {
+            self.editing = None;
+        }
+        if let Some(d) = &self.deleting
+            && !allowed(&self.view, &d.post_id, d.in_pane, false)
+        {
+            self.deleting = None;
+        }
     }
 
     fn save_edit(&mut self) {
@@ -674,7 +708,10 @@ impl App {
         match post_edit::save_outcome(&e.original, &e.content.text()) {
             SaveOutcome::Unchanged => self.editing = None,
             SaveOutcome::Empty => {
-                self.deleting = self.editing.take().map(|e| e.post_id);
+                self.deleting = self.editing.take().map(|e| Deleting {
+                    post_id: e.post_id,
+                    in_pane: e.in_pane,
+                });
             }
             SaveOutcome::Send(text) => {
                 e.saving = true;
@@ -860,6 +897,7 @@ impl App {
         if self.picker.as_ref().is_some_and(|p| p.in_pane) && root(&old) != new_root {
             self.picker = None;
         }
+        self.prune_edit_state();
         self.sync_list_width();
         if !wanted.is_empty() {
             self.send(Intent::LoadMedia(wanted));
@@ -987,7 +1025,7 @@ impl App {
                 picker: self.picker.as_ref(),
                 edit: post_edit::RowState {
                     editing: self.editing.as_ref(),
-                    deleting: self.deleting.as_deref(),
+                    deleting: self.deleting.as_ref(),
                 },
             }),
         }

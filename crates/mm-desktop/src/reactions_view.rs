@@ -131,13 +131,19 @@ pub fn action_bar<'a>(
     if post.can_edit {
         bar = bar.push(small(
             text("Edit").size(12).into(),
-            Message::EditClicked(post.id.clone()),
+            Message::EditClicked {
+                post_id: post.id.clone(),
+                in_pane: !in_channel,
+            },
         ));
     }
     if post.can_delete {
         bar = bar.push(small(
             text("Delete").size(12).into(),
-            Message::DeleteClicked(post.id.clone()),
+            Message::DeleteClicked {
+                post_id: post.id.clone(),
+                in_pane: !in_channel,
+            },
         ));
     }
     bar

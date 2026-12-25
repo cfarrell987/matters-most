@@ -10,8 +10,15 @@ use iced::{Center, Element, Fill, Length};
 use crate::app::Message;
 use crate::thread_view::reply_count_text;
 
-/// Id of the editor, so opening it can focus it.
-pub const EDITOR_ID: &str = "post-editor";
+/// Id of a list's editor, so opening it can focus it. A post can be in both
+/// lists; only the list it was opened from shows the editor.
+pub fn editor_id(in_pane: bool) -> &'static str {
+    if in_pane {
+        "post-editor-pane"
+    } else {
+        "post-editor"
+    }
+}
 /// Height of the typing line's slot, so it never shifts the layout.
 const TYPING_SLOT: f32 = 16.0;
 
@@ -19,12 +26,34 @@ const TYPING_SLOT: f32 = 16.0;
 #[derive(Clone, Copy, Default)]
 pub struct RowState<'a> {
     pub editing: Option<&'a Editing>,
-    pub deleting: Option<&'a str>,
+    pub deleting: Option<&'a Deleting>,
+}
+
+impl<'a> RowState<'a> {
+    /// The editor, if it is open on this post in this list.
+    pub fn editor_for(&self, post_id: &str, in_pane: bool) -> Option<&'a Editing> {
+        self.editing
+            .filter(|e| e.post_id == post_id && e.in_pane == in_pane)
+    }
+
+    /// Whether the delete confirmation is open on this post in this list.
+    pub fn confirming(&self, post_id: &str, in_pane: bool) -> bool {
+        self.deleting
+            .is_some_and(|d| d.post_id == post_id && d.in_pane == in_pane)
+    }
+}
+
+/// The post whose delete confirmation is open, and the list it is in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deleting {
+    pub post_id: String,
+    pub in_pane: bool,
 }
 
 /// The one open inline editor.
 pub struct Editing {
     pub post_id: String,
+    pub in_pane: bool,
     pub content: text_editor::Content,
     pub original: String,
     pub error: Option<String>,
@@ -32,9 +61,10 @@ pub struct Editing {
 }
 
 impl Editing {
-    pub fn new(post_id: String, message: &str) -> Editing {
+    pub fn new(post_id: String, in_pane: bool, message: &str) -> Editing {
         Editing {
             post_id,
+            in_pane,
             content: text_editor::Content::with_text(message),
             original: message.to_string(),
             error: None,
@@ -90,7 +120,7 @@ fn key_binding(press: KeyPress) -> Option<Binding<Message>> {
 /// The editor with its error line and Save and Cancel buttons.
 pub fn editor(edit: &Editing) -> Element<'_, Message> {
     let mut input = editor_widget(&edit.content)
-        .id(EDITOR_ID)
+        .id(editor_id(edit.in_pane))
         .key_binding(key_binding)
         .height(Length::Shrink);
     if !edit.saving {
@@ -154,6 +184,41 @@ pub fn typing_slot(line: Option<&str>) -> Element<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn press(key: Key, shift: bool) -> KeyPress {
+        use iced::keyboard::Modifiers;
+        KeyPress {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers: if shift {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            },
+            text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+        }
+    }
+
+    #[test]
+    fn enter_saves_shift_enter_breaks_line_escape_cancels() {
+        let enter = Key::Named(Named::Enter);
+        assert!(matches!(
+            key_binding(press(enter.clone(), false)),
+            Some(Binding::Custom(Message::EditSave))
+        ));
+        assert!(matches!(
+            key_binding(press(enter, true)),
+            Some(Binding::Enter)
+        ));
+        assert!(matches!(
+            key_binding(press(Key::Named(Named::Escape), false)),
+            Some(Binding::Custom(Message::EditCancel))
+        ));
+    }
 
     #[test]
     fn save_outcome_unchanged_empty_send() {

@@ -123,6 +123,7 @@ fn post_body_builds_every_block_kind() {
         link: Some("https://i.example/p.png".into()),
     };
     let rich = RichPost {
+        source: String::new(),
         blocks,
         jumbo: false,
         images: vec![img.clone()],
@@ -184,7 +185,6 @@ fn post_body_builds_every_block_kind() {
         can_edit: false,
         can_delete: false,
         reply_count: 0,
-        message: String::new(),
         reaction_media: Vec::new(),
     };
     let vm = mm_core::ViewModel {
@@ -338,6 +338,7 @@ fn attachment_images_render_inside_the_attachment_only() {
         alt: String::new(),
     };
     let rich = RichPost {
+        source: String::new(),
         blocks: vec![img_block("https://e/body.png")],
         jumbo: false,
         images: vec![

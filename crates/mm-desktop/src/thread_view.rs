@@ -10,8 +10,9 @@ use mm_core::{ModeScope, PostItem, ReplyContext, ThreadPane, ThreadSummary};
 
 use crate::app::Message;
 use crate::emoji_picker;
-use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, post_row, virtual_rows};
+use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, virtual_rows};
 use crate::post_edit;
+use crate::post_row::post_row;
 
 pub const PANE_WIDTH: f32 = 400.0;
 /// The pane with its divider: what it takes from the channel list.
@@ -227,7 +228,6 @@ mod tests {
             can_edit: false,
             can_delete: false,
             reply_count: 0,
-            message: String::new(),
             reaction_media: Vec::new(),
         };
         assert_eq!(thread_target(&root), "r");

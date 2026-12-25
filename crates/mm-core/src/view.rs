@@ -82,8 +82,6 @@ pub struct PostItem {
     pub can_delete: bool,
     /// A root's known reply count, for the delete prompt; 0 for replies.
     pub reply_count: i64,
-    /// The raw text, for the inline editor.
-    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,7 +233,6 @@ pub(crate) fn post_item(store: &Store, p: &Post, continuation: bool) -> Option<P
         can_edit,
         can_delete,
         reply_count,
-        message: p.message.clone(),
     })
 }
 
