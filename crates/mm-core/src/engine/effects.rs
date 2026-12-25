@@ -53,6 +53,25 @@ impl<K: Hash + Eq + Clone> Throttle<K> {
         true
     }
 
+    /// True (and recorded) if a call for `key` may run now. A refused call
+    /// is dropped, not queued: for calls whose late copy is worthless.
+    pub(super) fn admit_or_drop(&mut self, key: K, now: Instant) -> bool {
+        if self
+            .last
+            .get(&key)
+            .is_some_and(|at| now < *at + self.window)
+        {
+            return false;
+        }
+        self.note(key, now);
+        true
+    }
+
+    /// Changes the window; calls already recorded keep their times.
+    pub(super) fn set_window(&mut self, window: Duration) {
+        self.window = window;
+    }
+
     /// Records a call made without asking (it also satisfies a pending one).
     pub(super) fn note(&mut self, key: K, now: Instant) {
         self.pending.remove(&key);
@@ -325,10 +344,12 @@ impl Engine {
         Ok(())
     }
 
-    /// The earliest of the presence poll and pending throttled calls.
+    /// The earliest of the presence poll, pending throttled calls and the
+    /// next typing expiry.
     pub(super) fn next_tick(&self) -> Option<Instant> {
         [
             self.presence_at,
+            self.store.typing.next_expiry().map(Instant::from_std),
             self.view_throttle.next_due(),
             self.unreads_throttle.next_due(),
             self.thread_read_throttle.next_due(),
@@ -340,6 +361,9 @@ impl Engine {
     }
 
     pub(super) async fn tick(&mut self) {
+        if self.store.typing.prune(std::time::Instant::now()) {
+            self.emit();
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -486,6 +510,17 @@ mod tests {
         assert_eq!(t.next_due(), Some(t0 + window * 2));
         assert!(t.take_due(t0 + window).is_empty());
         assert_eq!(t.take_due(t0 + window * 2), ["a"]);
+    }
+
+    #[test]
+    fn throttle_admit_or_drop_queues_nothing_and_follows_the_window() {
+        let t0 = Instant::now();
+        let mut t = Throttle::new(Duration::from_secs(5));
+        assert!(t.admit_or_drop("a", t0));
+        assert!(!t.admit_or_drop("a", t0 + Duration::from_secs(1)));
+        assert_eq!(t.next_due(), None);
+        t.set_window(Duration::from_secs(1));
+        assert!(t.admit_or_drop("a", t0 + Duration::from_secs(1)));
     }
 
     #[test]

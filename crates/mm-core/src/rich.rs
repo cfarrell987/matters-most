@@ -59,6 +59,8 @@ pub struct FileItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RichPost {
+    /// The post's raw text, for the inline editor.
+    pub source: String,
     pub blocks: Vec<Block>,
     pub jumbo: bool,
     /// `Block::Image` URLs plus the first image embed. A `Block::Image` also
@@ -75,6 +77,7 @@ static NULL: Value = Value::Null;
 pub fn rich_post(post: &Post) -> RichPost {
     if post.kind.starts_with("system_") {
         return RichPost {
+            source: post.message.clone(),
             blocks: vec![Block::Paragraph(vec![Inline {
                 text: post.message.clone(),
                 style: Default::default(),
@@ -149,6 +152,7 @@ pub fn rich_post(post: &Post) -> RichPost {
     }
 
     let mut rich = RichPost {
+        source: post.message.clone(),
         blocks,
         jumbo,
         images,

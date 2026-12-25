@@ -37,6 +37,7 @@ impl Engine {
         self.thread_read_due = false;
         self.thread_reads = Default::default();
         self.media.reset();
+        self.interactions = Default::default();
     }
 
     /// The token was rejected: clear it and ask for a new sign-in.
@@ -181,12 +182,14 @@ impl Engine {
         // Only teams and the current team's channels, members and categories
         // are required; any other failure shows an error and is skipped.
         if let Some(config) = self.optional(client.client_config().await)? {
+            self.store.apply_client_config(&config);
             self.store.crt_server = config.collapsed_threads;
         }
-        for p in self
+        let prefs = self
             .optional(client.my_preferences().await)?
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        self.store.apply_recent_emoji_pref(&prefs);
+        for p in prefs {
             self.store.preferences.insert((p.category, p.name), p.value);
         }
         if let Some(team_id) = self.store.current_team.clone() {

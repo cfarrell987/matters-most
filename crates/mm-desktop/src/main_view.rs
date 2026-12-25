@@ -5,23 +5,24 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
-use chrono::{DateTime, Local, TimeZone};
-use iced::font::{Style as FontStyle, Weight};
+use chrono::{DateTime, TimeZone};
+use iced::font::Weight;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Space, button, column, container, hover, row, rule, scrollable, sensor, stack, text, text_input,
+    Space, button, column, container, row, rule, scrollable, sensor, stack, text, text_input,
 };
 use iced::{Center, Color, Element, Fill, Font, Length, Right, Size, Theme, Top};
 use mm_api::ChannelType;
-use mm_core::markdown::Block;
 use mm_core::{
-    ChannelItem, ConnState, PostItem, Presence, ReplyContext, ReplyMode, SidebarSection, TeamItem,
-    ThreadSummary, ViewModel,
+    ChannelItem, ConnState, PostItem, Presence, ReplyMode, SidebarSection, TeamItem, ViewModel,
 };
 
 use crate::app::Message;
-use crate::rich_view::{ImageHandles, post_body};
-use crate::thread_view::{self, mode_caption, reply_label, summary_text, thread_target};
+use crate::emoji_picker::{self, Picker};
+use crate::post_edit::{self, RowState};
+use crate::post_row::post_row;
+use crate::rich_view::ImageHandles;
+use crate::thread_view::{self, mode_caption};
 use crate::threads_list;
 use crate::virtual_list::{MEASURE_ANTICIPATE, Measured, Slot, anticipate_for, plan_ranges};
 
@@ -197,6 +198,10 @@ pub struct Screen<'a> {
     pub list: Measured<'a>,
     /// The thread pane's sensor state.
     pub thread_list: Measured<'a>,
+    /// The open emoji picker, drawn over the list it came from.
+    pub picker: Option<&'a Picker>,
+    /// The open editor and delete confirmation.
+    pub edit: RowState<'a>,
 }
 
 pub fn view(screen: Screen<'_>) -> Element<'_, Message> {
@@ -485,7 +490,7 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
     let header = container(text(label).size(18).font(bold())).padding(10);
 
     let rows = virtual_rows(&vm.posts, 0, screen.list, &CHANNEL_LIST, |post| {
-        post_row(post, vm, images, theme, true)
+        post_row(post, vm, images, theme, screen.edit, true)
     });
     let posts = column(rows).spacing(ROW_SPACING).padding(10).width(Fill);
     let list = scrollable(posts)
@@ -507,15 +512,22 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
             .on_submit_maybe((!screen.sending).then_some(Message::DraftSubmit));
     }
 
-    column![
+    let centre = column![
         header,
         rule::horizontal(1),
         list,
-        container(compose).padding(10)
+        container(compose).padding(10),
+        post_edit::typing_slot(vm.typing.as_deref())
     ]
     .width(Fill)
-    .height(Fill)
-    .into()
+    .height(Fill);
+    // Always a stack, so the list keeps its widget state (scroll offset,
+    // sensors, composer) when the picker opens or closes.
+    let card = screen
+        .picker
+        .filter(|p| !p.in_pane)
+        .map(|p| emoji_picker::overlay(p, vm, images));
+    emoji_picker::layered(centre.into(), card).into()
 }
 
 /// A spacer sensor's key: a hash of the first post it covers, so it needs
@@ -543,97 +555,6 @@ fn hash_id(id: &str) -> u64 {
     let mut h = DefaultHasher::new();
     id.hash(&mut h);
     h.finish()
-}
-
-/// A system post's text: its paragraphs joined by spaces.
-fn system_text(post: &PostItem) -> String {
-    post.body
-        .blocks
-        .iter()
-        .filter_map(|b| match b {
-            Block::Paragraph(inlines) => {
-                Some(inlines.iter().map(|i| i.text.as_str()).collect::<String>())
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Collapsed mode: the reply count and participants under a root. Bold
-/// with a mention pill when unread; a click opens the thread.
-fn summary_line<'a>(post: &'a PostItem, summary: &ThreadSummary) -> Element<'a, Message> {
-    let mut label = text(summary_text(summary))
-        .size(13)
-        .style(|theme: &Theme| text::Style {
-            color: Some(theme.extended_palette().primary.base.color),
-        });
-    if summary.unread {
-        label = label.font(bold());
-    }
-    let mut content = row![label].spacing(6).align_y(Center);
-    if let Some(p) = mention_pill_text(summary.mentions) {
-        content = content.push(pill(p));
-    }
-    button(content)
-        .padding(0)
-        .style(button::text)
-        .on_press(Message::OpenThread(post.id.clone()))
-        .into()
-}
-
-/// Inline mode: what a reply answers, above its body; a click opens the
-/// thread.
-fn reply_line(context: &ReplyContext) -> Element<'_, Message> {
-    button(text(reply_label(context)).size(12).style(text::secondary))
-        .padding(0)
-        .style(button::text)
-        .on_press(Message::OpenThread(context.root_id.clone()))
-        .into()
-}
-
-/// A post's row. In the channel list (`in_channel`) it also shows its
-/// reply label or thread summary, and a Reply button while hovered; the
-/// thread pane shows the post alone.
-pub fn post_row<'a>(
-    post: &'a PostItem,
-    vm: &'a ViewModel,
-    images: &'a ImageHandles,
-    theme: &'a Theme,
-    in_channel: bool,
-) -> Element<'a, Message> {
-    let body: Element<'a, Message> = if post.is_system {
-        text(system_text(post))
-            .style(text::secondary)
-            .font(Font {
-                style: FontStyle::Italic,
-                ..Font::DEFAULT
-            })
-            .into()
-    } else {
-        post_body(post, vm, images, theme)
-    };
-    let mut col = column![].spacing(2).width(Fill);
-    if !post.continuation {
-        let author = text(&post.author).font(bold());
-        let time = text(format_time(post.create_at, &Local)).style(text::secondary);
-        col = col.push(row![author, time].spacing(8).align_y(Center));
-    }
-    if !in_channel {
-        return col.push(body).into();
-    }
-    col = col
-        .extend(post.reply_to.as_ref().map(reply_line))
-        .push(body)
-        .extend(post.thread.as_ref().map(|s| summary_line(post, s)));
-    if post.is_system {
-        return col.into();
-    }
-    let reply = button(text("Reply").size(12))
-        .padding([2, 8])
-        .style(button::secondary)
-        .on_press(Message::OpenThread(thread_target(post).to_string()));
-    hover(col, container(reply).width(Fill).align_x(Right))
 }
 
 fn footer<'a>(vm: &'a ViewModel, send_error: Option<&'a str>) -> Element<'a, Message> {
@@ -750,6 +671,10 @@ mod tests {
             thread_pane: None,
             threads_view: None,
             threads_entry: None,
+            typing: None,
+            quick_reactions: Vec::new(),
+            recent_emoji: Vec::new(),
+            custom_emoji: Default::default(),
         };
         assert_eq!(rows(&vm, &section).len(), 1);
     }

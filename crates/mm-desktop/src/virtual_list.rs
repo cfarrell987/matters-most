@@ -36,12 +36,12 @@ impl Height {
 /// between `old` and `new`: the post's images then take their real size.
 /// A key going from `Ready` to absent (evicted) does not count: a post is
 /// only shown again after re-fetching it, at the same size.
-fn became_ready(
-    keys: &[MediaKey],
+fn became_ready<'a>(
+    mut keys: impl Iterator<Item = &'a MediaKey>,
     old: &HashMap<MediaKey, MediaState>,
     new: &HashMap<MediaKey, MediaState>,
 ) -> bool {
-    keys.iter().any(|key| match (old.get(key), new.get(key)) {
+    keys.any(|key| match (old.get(key), new.get(key)) {
         (Some(MediaState::Ready(a)), Some(MediaState::Ready(b))) => {
             (a.width, a.height) != (b.width, b.height)
         }
@@ -159,18 +159,20 @@ impl ListState {
             if body_changed {
                 height.body = post.body.clone();
                 if visible {
-                    wanted.extend(
-                        post.body
-                            .media
-                            .iter()
-                            .filter(|k| !media.contains_key(*k))
-                            .cloned(),
-                    );
+                    wanted.extend(post.media().filter(|k| !media.contains_key(*k)).cloned());
                 } else {
                     height.stale = true;
                 }
-            } else if !visible && media_changed && became_ready(&post.body.media, old_media, media)
-            {
+            } else if visible {
+                // A reaction changes the chips, not the body: a new custom
+                // emoji on a visible post is asked for now.
+                wanted.extend(
+                    post.reaction_media
+                        .iter()
+                        .filter(|k| !media.contains_key(*k))
+                        .cloned(),
+                );
+            } else if !visible && media_changed && became_ready(post.media(), old_media, media) {
                 height.stale = true;
             }
         }
@@ -430,5 +432,35 @@ mod tests {
         let names = ids(1);
         let slots = plan(&names, &[], &[0], 5000.0);
         assert_eq!(slots, [Slot::Spacer(5000.0)]);
+    }
+
+    #[test]
+    fn visible_post_with_unchanged_body_asks_for_a_new_reaction_emoji() {
+        let post = PostItem {
+            id: "p1".into(),
+            author: String::new(),
+            create_at: 0,
+            body: Arc::new(mm_core::rich_post(&mm_api::Post::default())),
+            continuation: false,
+            is_system: false,
+            root_id: String::new(),
+            thread: None,
+            reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            can_edit: false,
+            can_delete: false,
+            reply_count: 0,
+            reaction_media: Vec::new(),
+        };
+        let mut list = ListState::default();
+        list.visible.insert("p1".into());
+        list.heights.insert("p1".into(), Height::new(40.0, &post));
+        let media = Arc::new(HashMap::new());
+        let key = MediaKey::Emoji("e1".into());
+        let mut reacted = post.clone();
+        reacted.reaction_media = vec![key.clone()];
+        let wanted = list.invalidate([&reacted], &media, &media);
+        assert_eq!(wanted, [key]);
     }
 }

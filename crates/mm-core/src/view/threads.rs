@@ -46,6 +46,8 @@ pub struct ThreadPane {
     pub following: Option<bool>,
     /// The thread has not been fetched yet.
     pub loading: bool,
+    /// Who is typing under this root.
+    pub typing: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,7 @@ pub(super) fn thread_pane(store: &Store) -> Option<ThreadPane> {
         replies,
         following: store.threads.get(root_id).and_then(|i| i.following),
         loading: reply_ids.is_none(),
+        typing: super::interactions::pane_typing(store, root_id),
     })
 }
 

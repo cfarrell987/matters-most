@@ -1,7 +1,11 @@
 mod app;
 mod bridge;
+mod emoji_picker;
 mod login;
 mod main_view;
+mod post_edit;
+mod post_row;
+mod reactions_view;
 mod rich_view;
 mod thread_view;
 mod threads_list;
@@ -57,6 +61,11 @@ fn main() -> iced::Result {
             } else {
                 Subscription::none()
             };
+            let escape = if app.picker_open() {
+                iced::event::listen_with(emoji_picker::escape_pressed)
+            } else {
+                Subscription::none()
+            };
             Subscription::batch([
                 engine_subscription(),
                 focus_subscription(),
@@ -64,6 +73,7 @@ fn main() -> iced::Result {
                 iced::window::resize_events().map(|(_, size)| Message::WindowResized(size)),
                 iced::event::listen_with(scale_events),
                 media_tick,
+                escape,
             ])
         })
         // The app follows the OS colour scheme itself: rich text needs it.

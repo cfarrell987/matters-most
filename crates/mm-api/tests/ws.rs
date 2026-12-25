@@ -48,10 +48,10 @@ fn parses_edited_and_deleted() {
 
 #[test]
 fn unknown_event_is_other() {
-    let text = r#"{"event":"typing","data":{},"broadcast":{},"seq":4}"#;
+    let text = r#"{"event":"emoji_added","data":{},"broadcast":{},"seq":4}"#;
     assert_eq!(
         parse_event(text).unwrap(),
-        Some(WsEvent::Other("typing".into()))
+        Some(WsEvent::Other("emoji_added".into()))
     );
 }
 
@@ -568,4 +568,69 @@ fn thread_read_changed_without_thread_id_is_all() {
         parse_event(one).unwrap(),
         Some(WsEvent::ThreadReadChanged { team_id, thread_id: Some(id), .. }) if team_id == "t2" && id == "r1"
     ));
+}
+
+#[test]
+fn reaction_added_decodes_string_payload() {
+    let text = r#"{"event":"reaction_added","data":{"reaction":"{\"user_id\":\"u1\",\"post_id\":\"p1\",\"emoji_name\":\"smile\",\"create_at\":7,\"channel_id\":\"c1\"}"},"broadcast":{"channel_id":"c1"},"seq":5}"#;
+    match parse_event(text).unwrap() {
+        Some(WsEvent::ReactionAdded(r)) => {
+            assert_eq!(
+                (
+                    r.user_id.as_str(),
+                    r.post_id.as_str(),
+                    r.emoji_name.as_str()
+                ),
+                ("u1", "p1", "smile")
+            );
+            assert_eq!((r.channel_id.as_str(), r.create_at), ("c1", 7));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn reaction_added_accepts_object_payload() {
+    let text = r#"{"event":"reaction_added","data":{"reaction":{"user_id":"u1","post_id":"p1","emoji_name":"smile"}},"broadcast":{"channel_id":"c4"},"seq":5}"#;
+    match parse_event(text).unwrap() {
+        Some(WsEvent::ReactionAdded(r)) => assert_eq!(r.channel_id, "c4"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn reaction_removed_takes_broadcast_channel() {
+    let text = r#"{"event":"reaction_removed","data":{"reaction":"{\"user_id\":\"u1\",\"post_id\":\"p1\",\"emoji_name\":\"+1\",\"channel_id\":\"\"}"},"broadcast":{"channel_id":"c9"},"seq":6}"#;
+    match parse_event(text).unwrap() {
+        Some(WsEvent::ReactionRemoved(r)) => {
+            assert_eq!(r.channel_id, "c9");
+            assert_eq!(r.emoji_name, "+1");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn typing_decodes() {
+    let text = r#"{"event":"typing","data":{"user_id":"u2","parent_id":"r1"},"broadcast":{"channel_id":"c1","omit_users":{"u1":true}},"seq":7}"#;
+    assert_eq!(
+        parse_event(text).unwrap(),
+        Some(WsEvent::Typing {
+            channel_id: "c1".into(),
+            parent_id: "r1".into(),
+            user_id: "u2".into()
+        })
+    );
+}
+
+#[test]
+fn post_deleted_with_zero_delete_at_still_decodes() {
+    let text = r#"{"event":"post_deleted","data":{"delete_by":"u1","post":"{\"id\":\"p1\",\"create_at\":3,\"update_at\":4,\"delete_at\":0,\"user_id\":\"u1\",\"channel_id\":\"c1\",\"root_id\":\"\",\"message\":\"gone\",\"type\":\"\",\"metadata\":{}}"},"broadcast":{"channel_id":"c1"},"seq":8}"#;
+    match parse_event(text).unwrap() {
+        Some(WsEvent::PostDeleted(p)) => {
+            assert_eq!(p.id, "p1");
+            assert_eq!(p.delete_at, 0);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }

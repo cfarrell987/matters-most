@@ -71,6 +71,8 @@ pub struct Post {
     pub create_at: i64,
     pub update_at: i64,
     pub delete_at: i64,
+    /// When the post was last edited; 0 if never.
+    pub edit_at: i64,
     pub user_id: String,
     pub channel_id: String,
     pub root_id: String,
@@ -97,6 +99,19 @@ pub struct PostMetadata {
     /// Keyed by image URL.
     pub images: HashMap<String, PostImage>,
     pub emojis: Vec<CustomEmoji>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub reactions: Vec<Reaction>,
+}
+
+/// An emoji reaction. `channel_id` is only set on WebSocket events.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Reaction {
+    pub user_id: String,
+    pub post_id: String,
+    pub emoji_name: String,
+    pub channel_id: String,
+    pub create_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -270,4 +285,12 @@ pub struct UserStatus {
 pub struct ClientConfig {
     #[serde(rename = "CollapsedThreads")]
     pub collapsed_threads: String,
+    /// Seconds a post stays editable; `"-1"` for no limit.
+    #[serde(rename = "PostEditTimeLimit")]
+    pub post_edit_time_limit: String,
+    /// `"true"` or `"false"`.
+    #[serde(rename = "EnableUserTypingMessages")]
+    pub enable_user_typing_messages: String,
+    #[serde(rename = "TimeBetweenUserTypingUpdatesMilliseconds")]
+    pub typing_interval_ms: String,
 }

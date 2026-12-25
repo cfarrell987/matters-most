@@ -13,8 +13,11 @@ use mm_core::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
+use crate::post_edit::{self, Deleting, Editing, SaveOutcome};
+use crate::reactions_view::quick_media;
 use crate::rich_view::{ImageHandles, safe_link};
 use crate::thread_view;
 use crate::virtual_list::ListState;
@@ -60,6 +63,14 @@ pub struct App {
     open_url: fn(&str) -> io::Result<()>,
     /// The window's display scale factor, once known; sent to the engine.
     scale: Option<f32>,
+    /// The open emoji picker.
+    picker: Option<Picker>,
+    /// `LoadCustomEmoji` was sent for a recent emoji that needs it.
+    custom_emoji_asked: bool,
+    /// The open inline editor (at most one).
+    editing: Option<Editing>,
+    /// The post whose delete confirmation is open.
+    deleting: Option<Deleting>,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -69,10 +80,13 @@ fn wanted_media<'a>(
     post: &'a PostItem,
     media: &'a HashMap<MediaKey, MediaState>,
 ) -> impl Iterator<Item = &'a MediaKey> {
-    post.body
-        .media
-        .iter()
+    post.media()
         .filter(|k| matches!(media.get(*k), None | Some(MediaState::Ready(_))))
+}
+
+/// Whether a media key needs asking for: absent, or ready (to mark as used).
+fn missing_or_ready(media: &HashMap<MediaKey, MediaState>, key: &MediaKey) -> bool {
+    matches!(media.get(key), None | Some(MediaState::Ready(_)))
 }
 
 /// The thread pane's posts: its root, then the replies.
@@ -162,6 +176,42 @@ pub enum Message {
         first: String,
         range: Range<usize>,
     },
+    /// A reaction chip: removes my reaction when `mine`, else adds one.
+    ReactionClicked {
+        post_id: String,
+        emoji: String,
+        mine: bool,
+    },
+    /// A quick-reaction button in the hover bar.
+    QuickReact {
+        post_id: String,
+        emoji: String,
+    },
+    /// The hover bar's picker button; `in_pane` for the thread pane's list.
+    OpenPicker {
+        post_id: String,
+        in_pane: bool,
+    },
+    PickerQuery(String),
+    PickerTab(PickerTab),
+    PickerChose(String),
+    /// The picker's backdrop or Escape.
+    ClosePicker,
+    /// A row's Edit button.
+    EditClicked {
+        post_id: String,
+        in_pane: bool,
+    },
+    EditAction(iced::widget::text_editor::Action),
+    EditSave,
+    EditCancel,
+    /// A row's Delete button.
+    DeleteClicked {
+        post_id: String,
+        in_pane: bool,
+    },
+    DeleteConfirm,
+    DeleteCancel,
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -240,6 +290,45 @@ impl fmt::Debug for Message {
                 .field("first", first)
                 .field("range", range)
                 .finish(),
+            Message::ReactionClicked {
+                post_id,
+                emoji,
+                mine,
+            } => f
+                .debug_struct("ReactionClicked")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .field("mine", mine)
+                .finish(),
+            Message::QuickReact { post_id, emoji } => f
+                .debug_struct("QuickReact")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .finish(),
+            Message::OpenPicker { post_id, in_pane } => f
+                .debug_struct("OpenPicker")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
+            Message::PickerQuery(s) => f.debug_tuple("PickerQuery").field(s).finish(),
+            Message::PickerTab(t) => f.debug_tuple("PickerTab").field(t).finish(),
+            Message::PickerChose(s) => f.debug_tuple("PickerChose").field(s).finish(),
+            Message::ClosePicker => f.write_str("ClosePicker"),
+            Message::EditClicked { post_id, in_pane } => f
+                .debug_struct("EditClicked")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
+            Message::EditAction(a) => f.debug_tuple("EditAction").field(a).finish(),
+            Message::EditSave => f.write_str("EditSave"),
+            Message::EditCancel => f.write_str("EditCancel"),
+            Message::DeleteClicked { post_id, in_pane } => f
+                .debug_struct("DeleteClicked")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
+            Message::DeleteConfirm => f.write_str("DeleteConfirm"),
+            Message::DeleteCancel => f.write_str("DeleteCancel"),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -271,6 +360,10 @@ fn starting_view() -> ViewModel {
         thread_pane: None,
         threads_view: None,
         threads_entry: None,
+        typing: None,
+        quick_reactions: Vec::new(),
+        recent_emoji: Vec::new(),
+        custom_emoji: Default::default(),
     }
 }
 
@@ -297,6 +390,10 @@ impl App {
             measured_width: None,
             open_url: open_in_browser,
             scale: None,
+            picker: None,
+            editing: None,
+            deleting: None,
+            custom_emoji_asked: false,
         }
     }
 
@@ -364,6 +461,22 @@ impl App {
                     self.draft = text;
                 }
             }
+            Message::Engine(Output::EditOk { post_id }) => {
+                if self.editing.as_ref().is_some_and(|e| e.post_id == post_id) {
+                    self.editing = None;
+                }
+            }
+            Message::Engine(Output::EditFailed {
+                post_id,
+                text,
+                error,
+            }) => {
+                if let Some(e) = self.editing.as_mut().filter(|e| e.post_id == post_id) {
+                    e.content = iced::widget::text_editor::Content::with_text(&text);
+                    e.error = Some(error);
+                    e.saving = false;
+                }
+            }
             Message::LoginServer(s) => self.login.server = s,
             Message::LoginUser(s) => self.login.login_id = s,
             Message::LoginPassword(s) => self.login.password = s,
@@ -378,7 +491,17 @@ impl App {
                     self.focused = focused;
                 }
             }
-            Message::DraftChanged(s) => self.draft = s,
+            Message::DraftChanged(s) => {
+                if !s.is_empty()
+                    && let Some(channel_id) = self.view.open_channel.clone()
+                {
+                    self.send(Intent::Typing {
+                        channel_id,
+                        root_id: None,
+                    });
+                }
+                self.draft = s;
+            }
             Message::DraftSubmit => self.submit_draft(),
             Message::ScrolledToTop => {
                 if !self.load_older_pending {
@@ -470,6 +593,12 @@ impl App {
             }
             Message::ThreadDraftChanged(s) => {
                 if let Some(pane) = &self.view.thread_pane {
+                    if let (false, Some(channel_id)) = (s.is_empty(), pane.channel_id.clone()) {
+                        self.send(Intent::Typing {
+                            channel_id,
+                            root_id: Some(pane.root_id.clone()),
+                        });
+                    }
                     if s.is_empty() {
                         self.thread_drafts.remove(&pane.root_id);
                     } else {
@@ -478,9 +607,138 @@ impl App {
                 }
             }
             Message::SubmitReply => self.submit_reply(),
+            Message::ReactionClicked {
+                post_id,
+                emoji,
+                mine,
+            } => self.send(if mine {
+                Intent::RemoveReaction { post_id, emoji }
+            } else {
+                Intent::AddReaction { post_id, emoji }
+            }),
+            Message::QuickReact { post_id, emoji } => {
+                self.send(Intent::AddReaction { post_id, emoji });
+            }
+            Message::OpenPicker { post_id, in_pane } => {
+                self.send(Intent::LoadCustomEmoji);
+                self.picker = Some(Picker::new(post_id, in_pane));
+                return iced::widget::operation::focus(emoji_picker::SEARCH_ID);
+            }
+            Message::PickerQuery(query) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.query = query;
+                }
+                self.request_picker_media();
+            }
+            Message::PickerTab(tab) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.tab = tab;
+                    picker.query.clear();
+                }
+                self.request_picker_media();
+            }
+            Message::PickerChose(emoji) => {
+                if let Some(picker) = self.picker.take() {
+                    self.send(Intent::AddReaction {
+                        post_id: picker.post_id,
+                        emoji,
+                    });
+                }
+            }
+            Message::ClosePicker => self.picker = None,
+            Message::EditClicked { post_id, in_pane } => return self.open_editor(post_id, in_pane),
+            Message::EditAction(action) => {
+                if let Some(e) = self.editing.as_mut().filter(|e| !e.saving) {
+                    e.content.perform(action);
+                }
+            }
+            Message::EditSave => self.save_edit(),
+            Message::EditCancel => self.editing = None,
+            Message::DeleteClicked { post_id, in_pane } => {
+                self.editing = None;
+                self.deleting = Some(Deleting { post_id, in_pane });
+            }
+            Message::DeleteConfirm => {
+                if let Some(d) = self.deleting.take() {
+                    self.send(Intent::DeletePost(d.post_id));
+                }
+            }
+            Message::DeleteCancel => self.deleting = None,
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    /// Opens the editor on a loaded post, closing any other editor and
+    /// delete confirmation.
+    fn open_editor(&mut self, post_id: String, in_pane: bool) -> Task<Message> {
+        let Some(post) = list_posts(&self.view, in_pane).find(|p| p.id == post_id) else {
+            return Task::none();
+        };
+        self.editing = Some(Editing::new(post_id, in_pane, &post.body.source));
+        self.deleting = None;
+        iced::widget::operation::focus(post_edit::editor_id(in_pane))
+    }
+
+    /// Drops the editor and delete confirmation whose post is gone from
+    /// its list, or no longer yours to change (a pane closed or moved to
+    /// another root takes its posts with it). The editor outlives the edit
+    /// window, so a refused save still finds it and keeps your text.
+    fn prune_edit_state(&mut self) {
+        let allowed = |vm: &ViewModel, id: &str, in_pane: bool| {
+            list_posts(vm, in_pane)
+                .find(|p| p.id == id)
+                .is_some_and(|p| p.can_delete)
+        };
+        if let Some(e) = &self.editing
+            && !allowed(&self.view, &e.post_id, e.in_pane)
+        {
+            self.editing = None;
+        }
+        if let Some(d) = &self.deleting
+            && !allowed(&self.view, &d.post_id, d.in_pane)
+        {
+            self.deleting = None;
+        }
+    }
+
+    fn save_edit(&mut self) {
+        let Some(e) = self.editing.as_mut().filter(|e| !e.saving) else {
+            return;
+        };
+        match post_edit::save_outcome(&e.original, &e.content.text()) {
+            SaveOutcome::Unchanged => self.editing = None,
+            SaveOutcome::Empty => {
+                self.deleting = self.editing.take().map(|e| Deleting {
+                    post_id: e.post_id,
+                    in_pane: e.in_pane,
+                });
+            }
+            SaveOutcome::Send(text) => {
+                e.saving = true;
+                e.error = None;
+                let post_id = e.post_id.clone();
+                self.send(Intent::EditPost { post_id, text });
+            }
+        }
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// Asks for the images of the custom emoji the picker shows now.
+    fn request_picker_media(&self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        let keys: Vec<MediaKey> = emoji_picker::shown_media(picker, &self.view)
+            .into_iter()
+            .filter(|k| matches!(self.view.media.get(k), None | Some(MediaState::Ready(_))))
+            .collect();
+        if !keys.is_empty() {
+            self.send(Intent::LoadMedia(keys));
+        }
     }
 
     /// The open thread's reply draft.
@@ -510,6 +768,7 @@ impl App {
             .into_iter()
             .flat_map(|p| wanted_media(p, &view.media))
             .cloned()
+            .chain(quick_media(&view).filter(|k| missing_or_ready(&view.media, k)))
             .collect();
         let list = self.list_mut(pane);
         list.record(posts, &id, size.height);
@@ -560,6 +819,7 @@ impl App {
             .chain(pane)
             .flat_map(|p| wanted_media(p, &self.view.media))
             .cloned()
+            .chain(quick_media(&self.view).filter(|k| missing_or_ready(&self.view.media, k)))
             .collect();
         if !keys.is_empty() {
             self.send(Intent::LoadMedia(keys));
@@ -594,6 +854,10 @@ impl App {
             self.send(Intent::WindowFocused(self.focused));
         }
         if was_in && !is_in {
+            self.picker = None;
+            self.editing = None;
+            self.deleting = None;
+            self.custom_emoji_asked = false;
             self.draft.clear();
             self.in_flight = None;
             self.send_error = None;
@@ -602,6 +866,9 @@ impl App {
         }
         if old.open_channel != new.open_channel {
             self.send_error = None;
+            self.picker = None;
+            self.editing = None;
+            self.deleting = None;
         }
         let new = self.view.clone();
         let mut wanted = Vec::new();
@@ -615,6 +882,8 @@ impl App {
         }
         if new.threads_view.is_none() {
             self.threads_requested_at = None;
+        } else {
+            self.picker = None;
         }
         let root = |vm: &ViewModel| vm.thread_pane.as_ref().map(|p| p.root_id.clone());
         let new_root = root(&new);
@@ -626,9 +895,35 @@ impl App {
                     .invalidate(pane_posts(&new), &old.media, &new.media),
             );
         }
+        if self.picker.as_ref().is_some_and(|p| p.in_pane) && root(&old) != new_root {
+            self.picker = None;
+        }
+        self.prune_edit_state();
         self.sync_list_width();
         if !wanted.is_empty() {
             self.send(Intent::LoadMedia(wanted));
+        }
+        // A recent emoji that is no unicode shortcode may be a custom one,
+        // whose image needs the list: ask for it once.
+        let unknown =
+            |names: &[String]| names.iter().any(|n| emojis::get_by_shortcode(n).is_none());
+        if !self.custom_emoji_asked
+            && new.custom_emoji.is_empty()
+            && (old.quick_reactions != new.quick_reactions || old.recent_emoji != new.recent_emoji)
+            && (unknown(&new.quick_reactions) || unknown(&new.recent_emoji))
+        {
+            self.custom_emoji_asked = true;
+            self.send(Intent::LoadCustomEmoji);
+        }
+        // The custom emoji list arrives after the picker opens.
+        if !Arc::ptr_eq(&old.custom_emoji, &new.custom_emoji) {
+            self.request_picker_media();
+            let keys: Vec<MediaKey> = quick_media(&new)
+                .filter(|k| missing_or_ready(&new.media, k))
+                .collect();
+            if !keys.is_empty() {
+                self.send(Intent::LoadMedia(keys));
+            }
         }
     }
 
@@ -728,6 +1023,11 @@ impl App {
                 theme: self.theme.as_ref().unwrap_or(&FALLBACK_THEME),
                 list: self.list.measured(),
                 thread_list: self.thread_list.measured(),
+                picker: self.picker.as_ref(),
+                edit: post_edit::RowState {
+                    editing: self.editing.as_ref(),
+                    deleting: self.deleting.as_ref(),
+                },
             }),
         }
     }

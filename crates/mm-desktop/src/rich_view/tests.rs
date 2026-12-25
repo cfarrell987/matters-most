@@ -123,6 +123,7 @@ fn post_body_builds_every_block_kind() {
         link: Some("https://i.example/p.png".into()),
     };
     let rich = RichPost {
+        source: String::new(),
         blocks,
         jumbo: false,
         images: vec![img.clone()],
@@ -179,6 +180,12 @@ fn post_body_builds_every_block_kind() {
         root_id: String::new(),
         thread: None,
         reply_to: None,
+        reactions: Vec::new(),
+        edited: false,
+        can_edit: false,
+        can_delete: false,
+        reply_count: 0,
+        reaction_media: Vec::new(),
     };
     let vm = mm_core::ViewModel {
         session: mm_core::SessionState::Starting,
@@ -197,6 +204,10 @@ fn post_body_builds_every_block_kind() {
         thread_pane: None,
         threads_view: None,
         threads_entry: None,
+        typing: None,
+        quick_reactions: Vec::new(),
+        recent_emoji: Vec::new(),
+        custom_emoji: Default::default(),
     };
     let file_key = MediaKey::External("https://i.example/f.png".into());
     let mut post = post;
@@ -327,6 +338,7 @@ fn attachment_images_render_inside_the_attachment_only() {
         alt: String::new(),
     };
     let rich = RichPost {
+        source: String::new(),
         blocks: vec![img_block("https://e/body.png")],
         jumbo: false,
         images: vec![

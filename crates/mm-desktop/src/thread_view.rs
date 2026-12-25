@@ -7,7 +7,10 @@ use iced::{Center, Element, Fill, Length};
 use mm_core::{ModeScope, PostItem, ReplyContext, ThreadPane, ThreadSummary};
 
 use crate::app::Message;
-use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, post_row, virtual_rows};
+use crate::emoji_picker;
+use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, virtual_rows};
+use crate::post_edit;
+use crate::post_row::post_row;
 
 pub const PANE_WIDTH: f32 = 400.0;
 /// The pane with its divider: what it takes from the channel list.
@@ -99,7 +102,11 @@ fn divider<'a>(label: String) -> Element<'a, Message> {
 
 pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Message> {
     let Screen {
-        vm, images, theme, ..
+        vm,
+        images,
+        theme,
+        edit,
+        ..
     } = *screen;
     let (label, follow) = follow_button(pane.following);
     let follow = button(text(label).size(13))
@@ -123,7 +130,7 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
     )
     .padding(10);
 
-    let row = |post| post_row(post, vm, images, theme, false);
+    let row = |post| post_row(post, vm, images, theme, edit, false);
     let root = pane.root.as_slice();
     let mut items = virtual_rows(root, 0, screen.thread_list, &THREAD_LIST, row);
     items.push(divider(if pane.loading {
@@ -150,15 +157,25 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
             .on_submit_maybe((!screen.replying).then_some(Message::SubmitReply));
     }
 
-    column![
+    let pane = column![
         header,
         rule::horizontal(1),
         list,
-        container(compose).padding(10)
+        container(compose).padding(10),
+        post_edit::typing_slot(pane.typing.as_deref())
     ]
     .width(Length::Fixed(PANE_WIDTH))
-    .height(Fill)
-    .into()
+    .height(Fill);
+    // Always a stack, so the list keeps its scroll offset when the picker
+    // opens or closes.
+    let card = screen
+        .picker
+        .filter(|p| p.in_pane)
+        .map(|p| emoji_picker::overlay(p, vm, images));
+    emoji_picker::layered(pane.into(), card)
+        .width(Length::Fixed(PANE_WIDTH))
+        .height(Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -207,6 +224,12 @@ mod tests {
             root_id: String::new(),
             thread: None,
             reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            can_edit: false,
+            can_delete: false,
+            reply_count: 0,
+            reaction_media: Vec::new(),
         };
         assert_eq!(thread_target(&root), "r");
         let reply = PostItem {

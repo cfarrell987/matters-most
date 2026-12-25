@@ -2,12 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::interactions::{RecentEmoji, TypingState};
 use crate::rich::{RichPost, rich_post};
 use crate::settings::ReplyMode;
 use crate::threads::{Inbox, ThreadInfo};
 use mm_api::{
-    Channel, ChannelMember, ChannelType, Post, PostList, SidebarCategories, Team, TeamUnread, User,
+    Channel, ChannelMember, ChannelType, CustomEmoji, Post, PostList, SidebarCategories, Team,
+    TeamUnread, User,
 };
 
 pub struct Store {
@@ -45,6 +48,16 @@ pub struct Store {
     pub open_thread: Option<String>,
     /// Whether the Threads inbox is shown instead of a channel.
     pub threads_view: bool,
+    /// Who is typing, by channel and thread.
+    pub typing: TypingState,
+    /// The server's custom emoji; empty until the picker first opens.
+    pub custom_emoji: Arc<Vec<CustomEmoji>>,
+    /// My `recent_emojis` preference, most recent first.
+    pub recent_emoji: Vec<RecentEmoji>,
+    /// Seconds a post stays editable; 0 or less means no limit.
+    pub edit_limit_secs: i64,
+    pub typing_enabled: bool,
+    pub typing_interval: Duration,
 }
 
 impl Default for Store {
@@ -75,6 +88,12 @@ impl Default for Store {
             inbox: None,
             open_thread: None,
             threads_view: false,
+            typing: TypingState::default(),
+            custom_emoji: Arc::new(Vec::new()),
+            recent_emoji: Vec::new(),
+            edit_limit_secs: -1,
+            typing_enabled: true,
+            typing_interval: crate::interactions::DEFAULT_TYPING_INTERVAL,
         }
     }
 }

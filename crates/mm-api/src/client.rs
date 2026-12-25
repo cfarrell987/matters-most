@@ -7,8 +7,8 @@ use url::Url;
 
 use crate::error::{ApiError, MFA_REQUIRED_ERROR_ID};
 use crate::models::{
-    ApiErrorBody, Channel, ChannelMember, ClientConfig, Post, PostList, Preference,
-    SidebarCategories, SidebarCategory, Team, TeamUnread, User, UserStatus, UserThread,
+    ApiErrorBody, Channel, ChannelMember, ClientConfig, CustomEmoji, Post, PostList, Preference,
+    Reaction, SidebarCategories, SidebarCategory, Team, TeamUnread, User, UserStatus, UserThread,
     UserThreadList,
 };
 
@@ -34,6 +34,20 @@ pub fn normalize_server_url(input: &str) -> Result<Url, ApiError> {
         url.set_path(&path);
     }
     Ok(url)
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved bytes, so `+` goes out
+/// as `%2B` (the `url` crate leaves it bare in a path).
+fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn push_collapsed(query: &mut Vec<(&'static str, String)>, collapsed: bool) {
@@ -338,6 +352,75 @@ impl Client {
             body["root_id"] = root_id.into();
         }
         self.post("posts", &body).await
+    }
+
+    pub async fn add_reaction(
+        &self,
+        user_id: &str,
+        post_id: &str,
+        emoji_name: &str,
+    ) -> Result<Reaction, ApiError> {
+        let body = serde_json::json!({
+            "user_id": user_id, "post_id": post_id, "emoji_name": emoji_name,
+        });
+        self.post("reactions", &body).await
+    }
+
+    pub async fn remove_reaction(
+        &self,
+        user_id: &str,
+        post_id: &str,
+        emoji_name: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!(
+            "users/{user_id}/posts/{post_id}/reactions/{}",
+            encode_segment(emoji_name)
+        );
+        let url = self.endpoint(&path)?;
+        let request = self.http.delete(url);
+        let _: serde_json::Value = Self::decode(self.send(request).await?).await?;
+        Ok(())
+    }
+
+    pub async fn patch_post(&self, post_id: &str, message: &str) -> Result<Post, ApiError> {
+        self.put(
+            &format!("posts/{post_id}/patch"),
+            &serde_json::json!({ "message": message }),
+        )
+        .await
+    }
+
+    pub async fn delete_post(&self, post_id: &str) -> Result<(), ApiError> {
+        let _: serde_json::Value = self.delete(&format!("posts/{post_id}")).await?;
+        Ok(())
+    }
+
+    /// `parent_id` is `""` for the channel itself.
+    pub async fn publish_typing(
+        &self,
+        user_id: &str,
+        channel_id: &str,
+        parent_id: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "channel_id": channel_id, "parent_id": parent_id });
+        let _: serde_json::Value = self.post(&format!("users/{user_id}/typing"), &body).await?;
+        Ok(())
+    }
+
+    pub async fn custom_emoji(
+        &self,
+        page: u32,
+        per_page: u32,
+    ) -> Result<Vec<CustomEmoji>, ApiError> {
+        self.get_with_query(
+            "emoji",
+            &[
+                ("page", page.to_string()),
+                ("per_page", per_page.to_string()),
+                ("sort", "name".to_string()),
+            ],
+        )
+        .await
     }
 
     pub async fn sidebar_categories(

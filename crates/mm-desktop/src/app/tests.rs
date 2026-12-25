@@ -35,6 +35,7 @@ fn app_with(view: ViewModel) -> (App, UnboundedReceiver<Intent>) {
 fn draft_kept_until_send_ok() {
     let (mut app, mut rx) = app_with(logged_in_view());
     let _ = app.update(Message::DraftChanged("hello".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::DraftSubmit);
 
     match rx.try_recv() {
@@ -84,6 +85,7 @@ fn send_failed_restores_text_into_empty_draft() {
 fn blank_draft_does_not_send() {
     let (mut app, mut rx) = app_with(logged_in_view());
     let _ = app.update(Message::DraftChanged("   \n ".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::DraftSubmit);
     assert!(rx.try_recv().is_err());
     assert_eq!(app.in_flight, None);
@@ -456,6 +458,12 @@ fn view_with_media(keys: &[MediaKey], media: Vec<(MediaKey, MediaState)>) -> Vie
             root_id: String::new(),
             thread: None,
             reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            can_edit: false,
+            can_delete: false,
+            reply_count: 0,
+            reaction_media: Vec::new(),
         }],
         media: Arc::new(media.into_iter().collect()),
         ..logged_in_view()
@@ -908,6 +916,7 @@ fn pane(root: &str) -> mm_core::ThreadPane {
         replies: vec![],
         following: Some(false),
         loading: false,
+        typing: None,
     }
 }
 
@@ -941,6 +950,7 @@ fn reply_submit_sends_send_with_root() {
     let (mut app, mut rx) = app_with(with_pane(logged_in_view(), "r1"));
     let _ = app.update(Message::DraftChanged("channel text".into()));
     let _ = app.update(Message::ThreadDraftChanged("hi".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::SubmitReply);
     match rx.try_recv() {
         Ok(Intent::Send {
@@ -975,6 +985,7 @@ fn reply_submit_sends_send_with_root() {
 fn blank_reply_does_not_send() {
     let (mut app, mut rx) = app_with(with_pane(logged_in_view(), "r1"));
     let _ = app.update(Message::ThreadDraftChanged("  \n ".into()));
+    while rx.try_recv().is_ok() {}
     let _ = app.update(Message::SubmitReply);
     assert!(rx.try_recv().is_err());
     assert!(app.thread_in_flight.is_none());
@@ -1231,4 +1242,475 @@ fn pane_heights_are_kept_apart_and_reset_with_the_root() {
     deliver_view(&mut app, view);
     assert!(app.thread_list.heights.is_empty());
     assert!(app.thread_list.visible.is_empty());
+}
+
+#[test]
+fn reaction_chip_mine_sends_remove() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::ReactionClicked {
+        post_id: "p1".into(),
+        emoji: "smile".into(),
+        mine: true,
+    });
+    match rx.try_recv() {
+        Ok(Intent::RemoveReaction { post_id, emoji }) => {
+            assert_eq!((post_id.as_str(), emoji.as_str()), ("p1", "smile"));
+        }
+        other => panic!("expected RemoveReaction, got {other:?}"),
+    }
+}
+
+#[test]
+fn reaction_chip_other_sends_add() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::ReactionClicked {
+        post_id: "p1".into(),
+        emoji: "smile".into(),
+        mine: false,
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p1" && emoji == "smile"
+    ));
+    let _ = app.update(Message::QuickReact {
+        post_id: "p2".into(),
+        emoji: "+1".into(),
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p2" && emoji == "+1"
+    ));
+}
+
+#[test]
+fn open_picker_sends_load_custom_emoji_and_sets_state() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: true,
+    });
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadCustomEmoji)));
+    let picker = app.picker.as_ref().expect("picker open");
+    assert_eq!(picker.post_id, "p1");
+    assert!(picker.in_pane);
+    assert_eq!(picker.tab, PickerTab::Recent);
+
+    let _ = app.update(Message::PickerQuery("smi".into()));
+    let _ = app.update(Message::PickerTab(PickerTab::Custom));
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!(picker.tab, PickerTab::Custom);
+    assert_eq!(picker.query, "");
+}
+
+#[test]
+fn picker_choose_adds_and_closes() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = rx.try_recv();
+    let _ = app.update(Message::PickerChose("tada".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p1" && emoji == "tada"
+    ));
+    assert!(app.picker.is_none());
+}
+
+#[test]
+fn escape_closes_picker() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    assert!(app.picker_open());
+    let _ = app.update(Message::ClosePicker);
+    assert!(!app.picker_open());
+}
+
+#[test]
+fn custom_quick_reaction_requests_its_image() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let view = ViewModel {
+        quick_reactions: vec!["smile".into(), "blobwave".into()],
+        custom_emoji: Arc::new(vec![mm_api::CustomEmoji {
+            id: "e1".into(),
+            name: "blobwave".into(),
+        }]),
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    match rx.try_recv() {
+        Ok(Intent::LoadMedia(keys)) => assert_eq!(keys, [MediaKey::Emoji("e1".into())]),
+        other => panic!("expected LoadMedia, got {other:?}"),
+    }
+}
+
+#[test]
+fn picker_closes_when_threads_view_opens() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let threads = mm_core::ThreadsView {
+        items: Vec::new(),
+        has_more: false,
+    };
+    let view = ViewModel {
+        threads_view: Some(threads),
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(!app.picker_open());
+}
+
+#[test]
+fn unknown_quick_reaction_loads_custom_emoji_once() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let with = |names: &[&str], app: &App| ViewModel {
+        quick_reactions: names.iter().map(|n| n.to_string()).collect(),
+        ..(*app.view).clone()
+    };
+    let view = with(&["smile", "blobwave"], &app);
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadCustomEmoji)));
+    let view = with(&["blobwave", "+1"], &app);
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(rx.try_recv().is_err());
+}
+
+fn post_item(id: &str, message: &str) -> PostItem {
+    PostItem {
+        id: id.into(),
+        author: "me".into(),
+        create_at: 0,
+        body: Arc::new(mm_core::rich_post(&mm_api::Post {
+            message: message.into(),
+            ..Default::default()
+        })),
+        continuation: false,
+        is_system: false,
+        root_id: String::new(),
+        thread: None,
+        reply_to: None,
+        reactions: Vec::new(),
+        edited: false,
+        can_edit: true,
+        can_delete: true,
+        reply_count: 0,
+        reaction_media: Vec::new(),
+    }
+}
+
+fn app_with_posts() -> (App, UnboundedReceiver<Intent>) {
+    app_with(ViewModel {
+        posts: vec![post_item("p1", "hello"), post_item("p2", "world")],
+        ..logged_in_view()
+    })
+}
+
+#[test]
+fn edit_clicked_opens_editor_with_message() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let e = app.editing.as_ref().expect("editor open");
+    assert_eq!(e.post_id, "p1");
+    assert_eq!(e.original, "hello");
+    assert_eq!(e.content.text().trim_end(), "hello");
+}
+
+#[test]
+fn only_one_editor_open() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::EditClicked {
+        post_id: "p2".into(),
+        in_pane: false,
+    });
+    assert_eq!(app.editing.as_ref().unwrap().post_id, "p2");
+    // Delete confirmation on another post closes the editor.
+    let _ = app.update(Message::DeleteClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    assert!(app.editing.is_none());
+    assert_eq!(app.deleting.as_ref().unwrap().post_id, "p1");
+}
+
+#[test]
+fn edit_save_unchanged_closes_without_intent() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::EditSave);
+    assert!(app.editing.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+fn type_into_editor(app: &mut App, text: &str) {
+    use iced::widget::text_editor::{Action, Edit};
+    let _ = app.update(Message::EditAction(Action::SelectAll));
+    let _ = app.update(Message::EditAction(Action::Edit(Edit::Delete)));
+    for c in text.chars() {
+        let _ = app.update(Message::EditAction(Action::Edit(Edit::Insert(c))));
+    }
+}
+
+#[test]
+fn edit_save_sends_edit_post() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    type_into_editor(&mut app, "bye");
+    let _ = app.update(Message::EditSave);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::EditPost { post_id, text }) if post_id == "p1" && text == "bye"
+    ));
+    assert!(app.editing.as_ref().unwrap().saving);
+}
+
+#[test]
+fn edit_save_empty_opens_delete_confirm() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    type_into_editor(&mut app, "  ");
+    let _ = app.update(Message::EditSave);
+    assert!(app.editing.is_none());
+    assert_eq!(app.deleting.as_ref().unwrap().post_id, "p1");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn edit_failed_keeps_text_and_shows_error() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    type_into_editor(&mut app, "bye");
+    let _ = app.update(Message::EditSave);
+    let _ = app.update(Message::Engine(Output::EditFailed {
+        post_id: "p1".into(),
+        text: "bye".into(),
+        error: "too old".into(),
+    }));
+    let e = app.editing.as_ref().expect("still open");
+    assert_eq!(e.error.as_deref(), Some("too old"));
+    assert!(!e.saving);
+    assert_eq!(e.content.text().trim_end(), "bye");
+}
+
+#[test]
+fn edit_ok_closes_editor() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::Engine(Output::EditOk {
+        post_id: "p2".into(),
+    }));
+    assert!(app.editing.is_some());
+    let _ = app.update(Message::Engine(Output::EditOk {
+        post_id: "p1".into(),
+    }));
+    assert!(app.editing.is_none());
+}
+
+#[test]
+fn delete_confirm_sends_delete_post() {
+    let (mut app, mut rx) = app_with_posts();
+    let _ = app.update(Message::DeleteClicked {
+        post_id: "p2".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::DeleteConfirm);
+    assert!(matches!(rx.try_recv(), Ok(Intent::DeletePost(id)) if id == "p2"));
+    assert!(app.deleting.is_none());
+    let _ = app.update(Message::DeleteClicked {
+        post_id: "p2".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::DeleteCancel);
+    assert!(app.deleting.is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn delete_prompt_counts_replies() {
+    assert_eq!(
+        post_edit::delete_prompt(3),
+        "Delete this message and its 3 replies?"
+    );
+    assert_eq!(
+        post_edit::delete_prompt(1),
+        "Delete this message and its 1 reply?"
+    );
+    assert_eq!(post_edit::delete_prompt(0), "Delete this message?");
+}
+
+#[test]
+fn draft_change_sends_typing_only_when_non_empty() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::DraftChanged("h".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::Typing { channel_id, root_id: None }) if channel_id == "c1"
+    ));
+    let _ = app.update(Message::DraftChanged(String::new()));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn thread_draft_change_sends_typing_with_root() {
+    let pane = mm_core::ThreadPane {
+        root_id: "r1".into(),
+        channel_id: Some("c1".into()),
+        channel_label: String::new(),
+        root: None,
+        replies: Vec::new(),
+        loading: false,
+        following: None,
+        typing: None,
+    };
+    let (mut app, mut rx) = app_with(ViewModel {
+        thread_pane: Some(pane),
+        ..logged_in_view()
+    });
+    let _ = app.update(Message::ThreadDraftChanged("x".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::Typing { channel_id, root_id: Some(r) }) if channel_id == "c1" && r == "r1"
+    ));
+    let _ = app.update(Message::ThreadDraftChanged(String::new()));
+    assert!(rx.try_recv().is_err());
+}
+
+fn pane_view(posts: Vec<PostItem>) -> ViewModel {
+    let pane = mm_core::ThreadPane {
+        root_id: "p1".into(),
+        channel_id: Some("c1".into()),
+        channel_label: String::new(),
+        root: posts.first().cloned(),
+        replies: Vec::new(),
+        loading: false,
+        following: None,
+        typing: None,
+    };
+    ViewModel {
+        posts,
+        thread_pane: Some(pane),
+        ..logged_in_view()
+    }
+}
+
+#[test]
+fn pane_editor_and_confirm_show_only_in_the_pane() {
+    let (mut app, _rx) = app_with(pane_view(vec![post_item("p1", "hello")]));
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: true,
+    });
+    let state = post_edit::RowState {
+        editing: app.editing.as_ref(),
+        deleting: app.deleting.as_ref(),
+    };
+    assert!(state.editor_for("p1", true).is_some());
+    assert!(state.editor_for("p1", false).is_none());
+    let _ = app.update(Message::DeleteClicked {
+        post_id: "p1".into(),
+        in_pane: true,
+    });
+    let state = post_edit::RowState {
+        editing: app.editing.as_ref(),
+        deleting: app.deleting.as_ref(),
+    };
+    assert!(state.confirming("p1", true));
+    assert!(!state.confirming("p1", false));
+    assert!(!state.confirming("p2", true));
+}
+
+#[test]
+fn view_without_the_post_clears_edit_state() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = app.update(Message::DeleteClicked {
+        post_id: "p2".into(),
+        in_pane: false,
+    });
+    assert!(app.deleting.is_some());
+    let view = ViewModel {
+        posts: Vec::new(),
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(app.editing.is_none() && app.deleting.is_none());
+    // Losing can_delete (no longer yours, or deleted) clears the editor too.
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let mut view = (*app.view).clone();
+    view.posts[0].can_edit = false;
+    view.posts[0].can_delete = false;
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(app.editing.is_none());
+}
+
+#[test]
+fn editor_survives_the_edit_window_closing_and_keeps_the_403_text() {
+    let (mut app, _rx) = app_with_posts();
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let mut view = (*app.view).clone();
+    view.posts[0].can_edit = false;
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(app.editing.is_some());
+    let _ = app.update(Message::Engine(Output::EditFailed {
+        post_id: "p1".into(),
+        text: "my words".into(),
+        error: "too late".into(),
+    }));
+    let e = app.editing.as_ref().expect("editor stays open");
+    assert_eq!(e.content.text().trim_end(), "my words");
+    assert_eq!(e.error.as_deref(), Some("too late"));
+}
+
+#[test]
+fn closing_the_pane_clears_a_pane_editor() {
+    let (mut app, _rx) = app_with(pane_view(vec![post_item("p1", "hello")]));
+    let _ = app.update(Message::EditClicked {
+        post_id: "p1".into(),
+        in_pane: true,
+    });
+    assert!(app.editing.is_some());
+    let view = ViewModel {
+        thread_pane: None,
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(app.editing.is_none());
 }
