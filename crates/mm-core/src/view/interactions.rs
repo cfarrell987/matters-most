@@ -103,7 +103,7 @@ pub(super) fn reaction_chips(store: &Store, p: &Post) -> Vec<ReactionChip> {
                     .filter(|u| Some(**u) != me)
                     .map(|u| username(store, u)),
             );
-            let glyph = emojis::get_by_shortcode(name).map(|e| e.as_str().to_string());
+            let glyph = crate::emoji::glyph(name).map(str::to_string);
             let custom = if glyph.is_none() {
                 custom_key(store, p, name)
             } else {
@@ -302,6 +302,8 @@ mod tests {
             react("a", "p", "partyparrot", 2),
             react("a", "p", "nosuchemoji", 3),
             react("a", "p", "stored", 4),
+            react("a", "p", "thumbsup", 5),
+            react("a", "p", "smiling_face_with_3_hearts", 6),
         ];
         p.metadata.emojis = vec![CustomEmoji {
             id: "e1".into(),
@@ -313,7 +315,10 @@ mod tests {
             name: "stored".into(),
         }]);
         let chips = &view(&s).posts[0].reactions;
-        assert!(chips[0].glyph.is_some() && chips[0].custom.is_none());
+        assert_eq!(chips[0].glyph.as_deref(), Some("👍"));
+        assert!(chips[0].custom.is_none());
+        assert_eq!(chips[4].glyph.as_deref(), Some("👍"));
+        assert_eq!(chips[5].glyph.as_deref(), Some("🥰"));
         assert_eq!(chips[1].custom, Some(MediaKey::Emoji("e1".into())));
         assert!(chips[1].glyph.is_none());
         assert!(chips[2].glyph.is_none() && chips[2].custom.is_none());

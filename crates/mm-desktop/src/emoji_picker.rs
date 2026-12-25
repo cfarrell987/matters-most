@@ -1,13 +1,13 @@
 //! The emoji picker: a card stacked over the list it was opened from. This
 //! module holds its state, the pure lookups behind it and its view.
 
-use emojis::Group;
 use iced::widget::{
     Space, button, column, container, image, mouse_area, row, scrollable, stack, text, text_input,
     tooltip,
 };
 use iced::{Bottom, ContentFit, Element, Fill, Length, Right, Theme};
 use mm_api::CustomEmoji;
+use mm_core::emoji::{self, Category, SystemEmoji};
 use mm_core::{MediaKey, ViewModel};
 
 use crate::app::Message;
@@ -42,7 +42,7 @@ pub fn layered<'a>(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerTab {
     Recent,
-    Group(Group),
+    Group(Category),
     Custom,
 }
 
@@ -102,11 +102,11 @@ impl PickItem {
     }
 }
 
-fn unicode_item(e: &'static emojis::Emoji) -> Option<PickItem> {
-    Some(PickItem::Unicode {
-        name: e.shortcode()?.to_string(),
-        glyph: e.as_str(),
-    })
+fn unicode_item(e: &'static SystemEmoji) -> PickItem {
+    PickItem::Unicode {
+        name: e.name().to_string(),
+        glyph: e.glyph,
+    }
 }
 
 fn custom_item(c: &CustomEmoji) -> PickItem {
@@ -116,16 +116,17 @@ fn custom_item(c: &CustomEmoji) -> PickItem {
     }
 }
 
-/// Up to `limit` emoji with a shortcode containing `query` (any case):
+/// Up to `limit` emoji with a name containing `query` (any case):
 /// unicode first, then custom.
 pub fn search(query: &str, custom: &[CustomEmoji], limit: usize) -> Vec<PickItem> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
         return Vec::new();
     }
-    let unicode = emojis::iter()
-        .filter(|e| e.shortcodes().any(|s| s.contains(&query)))
-        .filter_map(unicode_item);
+    let unicode = emoji::picker()
+        .iter()
+        .filter(|e| e.names.iter().any(|s| s.contains(&query)))
+        .map(unicode_item);
     let customs = custom
         .iter()
         .filter(|c| c.name.to_lowercase().contains(&query))
@@ -140,21 +141,16 @@ pub fn tab_items(tab: PickerTab, recent: &[String], custom: &[CustomEmoji]) -> V
         PickerTab::Recent => recent
             .iter()
             .filter_map(|name| {
-                emojis::get_by_shortcode(name)
-                    .and_then(unicode_item)
-                    .map(|item| match item {
-                        // Keep the name as stored, even if another
-                        // shortcode of the emoji comes first.
-                        PickItem::Unicode { glyph, .. } => PickItem::Unicode {
-                            name: name.clone(),
-                            glyph,
-                        },
-                        other => other,
+                // Keep the name as stored, even if it is an alias.
+                emoji::glyph(name)
+                    .map(|glyph| PickItem::Unicode {
+                        name: name.clone(),
+                        glyph,
                     })
                     .or_else(|| custom.iter().find(|c| c.name == *name).map(custom_item))
             })
             .collect(),
-        PickerTab::Group(group) => group.emojis().filter_map(unicode_item).collect(),
+        PickerTab::Group(category) => category.emoji().map(unicode_item).collect(),
         PickerTab::Custom => custom.iter().map(custom_item).collect(),
     }
 }
@@ -162,15 +158,15 @@ pub fn tab_items(tab: PickerTab, recent: &[String], custom: &[CustomEmoji]) -> V
 fn tab_label(tab: PickerTab) -> &'static str {
     match tab {
         PickerTab::Recent => "🕘",
-        PickerTab::Group(Group::SmileysAndEmotion) => "😀",
-        PickerTab::Group(Group::PeopleAndBody) => "👋",
-        PickerTab::Group(Group::AnimalsAndNature) => "🐻",
-        PickerTab::Group(Group::FoodAndDrink) => "🍔",
-        PickerTab::Group(Group::TravelAndPlaces) => "✈",
-        PickerTab::Group(Group::Activities) => "⚽",
-        PickerTab::Group(Group::Objects) => "💡",
-        PickerTab::Group(Group::Symbols) => "❤",
-        PickerTab::Group(Group::Flags) => "🏁",
+        PickerTab::Group(Category::SmileysEmotion) => "😀",
+        PickerTab::Group(Category::PeopleBody) => "👋",
+        PickerTab::Group(Category::AnimalsNature) => "🐻",
+        PickerTab::Group(Category::FoodDrink) => "🍔",
+        PickerTab::Group(Category::TravelPlaces) => "✈",
+        PickerTab::Group(Category::Activities) => "⚽",
+        PickerTab::Group(Category::Objects) => "💡",
+        PickerTab::Group(Category::Symbols) => "❤",
+        PickerTab::Group(Category::Flags) => "🏁",
         PickerTab::Custom => "Custom",
     }
 }
@@ -178,7 +174,7 @@ fn tab_label(tab: PickerTab) -> &'static str {
 /// The tabs, in order; Custom only when the server has custom emoji.
 pub fn tabs(has_custom: bool) -> Vec<PickerTab> {
     std::iter::once(PickerTab::Recent)
-        .chain(Group::iter().map(PickerTab::Group))
+        .chain(Category::ALL.map(PickerTab::Group))
         .chain(has_custom.then_some(PickerTab::Custom))
         .collect()
 }
@@ -396,12 +392,45 @@ mod tests {
     fn custom_tab_lists_all_custom() {
         let c = custom(&["a1", "b2", "c3"]);
         assert_eq!(tab_items(PickerTab::Custom, &[], &c).len(), 3);
-        assert!(!tab_items(PickerTab::Group(Group::Flags), &[], &c).is_empty());
+        assert!(!tab_items(PickerTab::Group(Category::Flags), &[], &c).is_empty());
+    }
+
+    #[test]
+    fn every_tab_entry_is_a_mattermost_name() {
+        let mut seen = 0;
+        for tab in tabs(false) {
+            for item in tab_items(tab, &[], &[]) {
+                let PickItem::Unicode { name, glyph } = &item else {
+                    panic!("custom item in {tab:?}");
+                };
+                assert_eq!(mm_core::emoji::glyph(name), Some(*glyph), "{name}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, mm_core::emoji::picker().len());
+        // Mattermost's spelling, which the server accepts.
+        let items = search("3_hearts", &[], 120);
+        assert_eq!(items[0].name(), "smiling_face_with_3_hearts");
+        // Searching an alias finds the emoji under its first name.
+        let items = search("thumbsup", &[], 120);
+        assert_eq!(items[0].name(), "+1");
+    }
+
+    #[test]
+    fn recent_tab_keeps_an_alias_as_stored() {
+        let items = tab_items(PickerTab::Recent, &["thumbsup".to_string()], &[]);
+        assert_eq!(
+            items,
+            [PickItem::Unicode {
+                name: "thumbsup".into(),
+                glyph: "👍"
+            }]
+        );
     }
 
     #[test]
     fn tabs_hide_custom_without_any() {
-        assert_eq!(tabs(false).last(), Some(&PickerTab::Group(Group::Flags)));
+        assert_eq!(tabs(false).last(), Some(&PickerTab::Group(Category::Flags)));
         assert_eq!(tabs(true).last(), Some(&PickerTab::Custom));
         assert_eq!(tabs(false).first(), Some(&PickerTab::Recent));
     }

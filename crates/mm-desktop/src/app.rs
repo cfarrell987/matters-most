@@ -905,8 +905,7 @@ impl App {
         }
         // A recent emoji that is no unicode shortcode may be a custom one,
         // whose image needs the list: ask for it once.
-        let unknown =
-            |names: &[String]| names.iter().any(|n| emojis::get_by_shortcode(n).is_none());
+        let unknown = |names: &[String]| names.iter().any(|n| !mm_core::emoji::is_system(n));
         if !self.custom_emoji_asked
             && new.custom_emoji.is_empty()
             && (old.quick_reactions != new.quick_reactions || old.recent_emoji != new.recent_emoji)

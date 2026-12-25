@@ -30,8 +30,8 @@ fn custom_image<'a>(
 
 /// An emoji by name: its glyph, else its custom image, else `:name:`.
 fn emoji_by_name<'a>(name: &'a str, vm: &ViewModel, images: &ImageHandles) -> Element<'a, Message> {
-    if let Some(e) = emojis::get_by_shortcode(name) {
-        return text(e.as_str()).size(15).into();
+    if let Some(glyph) = mm_core::emoji::glyph(name) {
+        return text(glyph).size(15).into();
     }
     let custom = vm.custom_emoji.iter().find(|c| c.name == name);
     custom
@@ -153,7 +153,7 @@ pub fn action_bar<'a>(
 pub fn quick_media(vm: &ViewModel) -> impl Iterator<Item = mm_core::MediaKey> + '_ {
     vm.quick_reactions
         .iter()
-        .filter(|name| emojis::get_by_shortcode(name).is_none())
+        .filter(|name| !mm_core::emoji::is_system(name))
         .filter_map(|name| vm.custom_emoji.iter().find(|c| c.name == *name))
         .map(|c| mm_core::MediaKey::Emoji(c.id.clone()))
 }
