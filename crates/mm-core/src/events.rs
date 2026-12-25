@@ -43,6 +43,9 @@ fn remove(store: &mut Store, channel_id: &str) -> Vec<Effect> {
 
 fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> Vec<Effect> {
     let channel_id = post.channel_id.clone();
+    store
+        .typing
+        .clear_user(&channel_id, &post.root_id, &post.user_id);
     let Some(channel) = store.channels.get(&channel_id) else {
         // Not loaded: a new DM/GM, a channel just joined, or another team's.
         let here = team_id.is_empty() || store.current_team.as_deref() == Some(team_id);
@@ -138,7 +141,9 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             store.upsert_post(post);
             vec![Effect::FetchMissingUsers]
         }
-        WsEvent::PostDeleted(post) => {
+        WsEvent::PostDeleted(mut post) => {
+            // The server's event says `delete_at: 0`; it is deleted anyway.
+            post.delete_at = post.delete_at.max(post.update_at).max(1);
             store.apply_post_deleted(&post);
             store.upsert_post(post);
             vec![Effect::FetchMissingUsers]
@@ -191,6 +196,7 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             Vec::new()
         }
         WsEvent::PreferencesChanged(preferences) => {
+            store.apply_recent_emoji_pref(&preferences);
             for p in preferences {
                 store.preferences.insert((p.category, p.name), p.value);
             }
@@ -199,8 +205,20 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
         event @ (WsEvent::ThreadUpdated { .. }
         | WsEvent::ThreadFollowChanged { .. }
         | WsEvent::ThreadReadChanged { .. }) => store.apply_thread_event(event),
-        // Handled in Plan 4b's interactions work.
-        WsEvent::ReactionAdded(_) | WsEvent::ReactionRemoved(_) | WsEvent::Typing { .. } => {
+        WsEvent::ReactionAdded(r) => {
+            store.apply_reaction(&r, true);
+            Vec::new()
+        }
+        WsEvent::ReactionRemoved(r) => {
+            store.apply_reaction(&r, false);
+            Vec::new()
+        }
+        WsEvent::Typing {
+            channel_id,
+            parent_id,
+            user_id,
+        } => {
+            store.apply_typing(&channel_id, &parent_id, &user_id);
             Vec::new()
         }
         WsEvent::Other(_) => Vec::new(),

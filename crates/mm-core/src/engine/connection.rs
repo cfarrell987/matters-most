@@ -141,6 +141,7 @@ impl Engine {
         if self.store.crt_server.is_empty() {
             // Failed at startup; retried on every `Hello` until it works.
             if let Some(config) = self.optional(client.client_config().await)? {
+                self.store.apply_client_config(&config);
                 self.store.crt_server = config.collapsed_threads;
             }
         }
