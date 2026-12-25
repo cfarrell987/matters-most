@@ -1362,3 +1362,18 @@ fn picker_closes_when_threads_view_opens() {
     let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
     assert!(!app.picker_open());
 }
+
+#[test]
+fn unknown_quick_reaction_loads_custom_emoji_once() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let with = |names: &[&str], app: &App| ViewModel {
+        quick_reactions: names.iter().map(|n| n.to_string()).collect(),
+        ..(*app.view).clone()
+    };
+    let view = with(&["smile", "blobwave"], &app);
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadCustomEmoji)));
+    let view = with(&["blobwave", "+1"], &app);
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(rx.try_recv().is_err());
+}

@@ -64,6 +64,8 @@ pub struct App {
     scale: Option<f32>,
     /// The open emoji picker.
     picker: Option<Picker>,
+    /// `LoadCustomEmoji` was sent for a recent emoji that needs it.
+    custom_emoji_asked: bool,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -354,6 +356,7 @@ impl App {
             open_url: open_in_browser,
             scale: None,
             picker: None,
+            custom_emoji_asked: false,
         }
     }
 
@@ -713,6 +716,7 @@ impl App {
         }
         if was_in && !is_in {
             self.picker = None;
+            self.custom_emoji_asked = false;
             self.draft.clear();
             self.in_flight = None;
             self.send_error = None;
@@ -754,6 +758,18 @@ impl App {
         self.sync_list_width();
         if !wanted.is_empty() {
             self.send(Intent::LoadMedia(wanted));
+        }
+        // A recent emoji that is no unicode shortcode may be a custom one,
+        // whose image needs the list: ask for it once.
+        let unknown =
+            |names: &[String]| names.iter().any(|n| emojis::get_by_shortcode(n).is_none());
+        if !self.custom_emoji_asked
+            && new.custom_emoji.is_empty()
+            && (old.quick_reactions != new.quick_reactions || old.recent_emoji != new.recent_emoji)
+            && (unknown(&new.quick_reactions) || unknown(&new.recent_emoji))
+        {
+            self.custom_emoji_asked = true;
+            self.send(Intent::LoadCustomEmoji);
         }
         // The custom emoji list arrives after the picker opens.
         if !Arc::ptr_eq(&old.custom_emoji, &new.custom_emoji) {
