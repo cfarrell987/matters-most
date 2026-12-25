@@ -33,5 +33,6 @@ jpeg-decoder = { version = "0.3", default-features = false }
 png = "0.18"
 libc = "0.2"
 dirs = "6"
+notify-rust = { version = "4.19", default-features = false, features = ["z-with-tokio"] }
 mm-api = { path = "crates/mm-api" }
 mm-core = { path = "crates/mm-core" }

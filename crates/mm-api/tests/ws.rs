@@ -228,6 +228,7 @@ fn posted_carries_mentions_and_team_id() {
             post,
             mentions,
             team_id,
+            ..
         }) => {
             assert_eq!(post.id, "p1");
             assert_eq!(mentions, vec!["u7", "u8"]);
@@ -630,6 +631,83 @@ fn post_deleted_with_zero_delete_at_still_decodes() {
         Some(WsEvent::PostDeleted(p)) => {
             assert_eq!(p.id, "p1");
             assert_eq!(p.delete_at, 0);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn posted_meta_decodes() {
+    let text = frame(
+        "posted",
+        &format!(
+            r#"{{"channel_type":"D","channel_display_name":"@admin","sender_name":"@admin","followers":"[\"u1\"]","post":"{POST_JSON}","team_id":""}}"#
+        ),
+        "{}",
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::Posted { meta, .. }) => {
+            assert_eq!(meta.followers, Some(vec!["u1".to_string()]));
+            assert_eq!(meta.channel_type, "D");
+            assert_eq!(meta.channel_display_name, "@admin");
+            assert_eq!(meta.sender_name, "@admin");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn posted_without_followers_is_none() {
+    let text = frame("posted", &format!(r#"{{"post":"{POST_JSON}"}}"#), "{}");
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::Posted { meta, .. }) => assert_eq!(meta.followers, None),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn posted_bad_followers_is_none_and_keeps_post() {
+    let text = frame(
+        "posted",
+        &format!(r#"{{"followers":"not json","post":"{POST_JSON}"}}"#),
+        "{}",
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::Posted { post, meta, .. }) => {
+            assert_eq!(post.id, "p1");
+            assert_eq!(meta.followers, None);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn user_updated_decodes() {
+    let text = frame(
+        "user_updated",
+        r#"{"user":{"id":"u1","username":"alice","notify_props":{"desktop":"all"}}}"#,
+        "{}",
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::UserUpdated(user)) => {
+            assert_eq!(user.username, "alice");
+            assert_eq!(user.notify_props.desktop, "all");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn channel_member_updated_decodes_string_payload() {
+    let text = frame(
+        "channel_member_updated",
+        r#"{"channelMember":"{\"channel_id\":\"c1\",\"user_id\":\"u1\",\"msg_count\":39,\"notify_props\":{\"desktop\":\"mention\",\"mark_unread\":\"all\"}}"}"#,
+        "{}",
+    );
+    match parse_event(&text).unwrap() {
+        Some(WsEvent::ChannelMemberUpdated(m)) => {
+            assert_eq!(m.channel_id, "c1");
+            assert_eq!(m.notify_props.desktop, "mention");
         }
         other => panic!("unexpected {other:?}"),
     }

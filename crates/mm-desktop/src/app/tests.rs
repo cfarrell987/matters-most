@@ -1714,3 +1714,62 @@ fn closing_the_pane_clears_a_pane_editor() {
     let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
     assert!(app.editing.is_none());
 }
+
+fn notice() -> mm_core::Notice {
+    mm_core::Notice {
+        post_id: "p1".into(),
+        channel_id: "c9".into(),
+        team_id: "t2".into(),
+        root_id: Some("r1".into()),
+        title: "Reply in Town Square".into(),
+        body: "@bob: hi".into(),
+        silent: false,
+    }
+}
+
+fn never_shown(_: mm_core::Notice) -> crate::notifier::ShowFuture {
+    Box::pin(std::future::pending())
+}
+
+#[test]
+fn engine_notify_starts_show_task() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    app.notifier = Notifier::with_backend(never_shown);
+    assert_eq!(app.notifier.waiting(), 0);
+    let _ = app.update(Message::Engine(Output::Notify(notice())));
+    assert_eq!(app.notifier.waiting(), 1);
+}
+
+#[test]
+fn notice_clicked_sends_open_notice() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::NoticeClicked(notice()));
+    match rx.try_recv() {
+        Ok(Intent::OpenNotice {
+            channel_id,
+            team_id,
+            root_id,
+        }) => {
+            assert_eq!(
+                (channel_id.as_str(), team_id.as_str(), root_id.as_deref()),
+                ("c9", "t2", Some("r1"))
+            );
+        }
+        other => panic!("expected OpenNotice, got {other:?}"),
+    }
+}
+
+#[test]
+fn notify_after_logout_is_dropped() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    app.notifier = Notifier::with_backend(never_shown);
+    set_session(&mut app, SessionState::LoggedOut { notice: None });
+    let _ = app.update(Message::Engine(Output::Notify(notice())));
+    assert_eq!(app.notifier.waiting(), 0);
+}
+
+#[test]
+fn notice_clicked_debug_hides_text() {
+    let s = format!("{:?}", Message::NoticeClicked(notice()));
+    assert!(!s.contains("hi") && s.contains("p1"), "{s}");
+}

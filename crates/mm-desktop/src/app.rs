@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
+use crate::notifier::Notifier;
 use crate::post_edit::{self, Deleting, Editing, SaveOutcome};
 use crate::reactions_view::quick_media;
 use crate::rich_view::{ImageHandles, safe_link};
@@ -71,6 +72,8 @@ pub struct App {
     editing: Option<Editing>,
     /// The post whose delete confirmation is open.
     deleting: Option<Deleting>,
+    /// Shows desktop notifications.
+    notifier: Notifier,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -110,6 +113,8 @@ fn open_in_browser(url: &str) -> io::Result<()> {
 pub enum Message {
     EngineReady(UnboundedSender<Intent>),
     Engine(Output),
+    /// A desktop notification was clicked.
+    NoticeClicked(mm_core::Notice),
     LoginServer(String),
     LoginUser(String),
     LoginPassword(String),
@@ -226,6 +231,8 @@ impl fmt::Debug for Message {
             Message::LoginUser(s) => f.debug_tuple("LoginUser").field(s).finish(),
             Message::LoginPassword(_) => f.write_str("LoginPassword(<redacted>)"),
             Message::LoginMfa(_) => f.write_str("LoginMfa(<redacted>)"),
+            // Only the id: notification text stays out of logs.
+            Message::NoticeClicked(n) => f.debug_tuple("NoticeClicked").field(&n.post_id).finish(),
             Message::LoginSubmit => f.write_str("LoginSubmit"),
             Message::TeamClicked(s) => f.debug_tuple("TeamClicked").field(s).finish(),
             Message::ChannelClicked(s) => f.debug_tuple("ChannelClicked").field(s).finish(),
@@ -394,6 +401,7 @@ impl App {
             editing: None,
             deleting: None,
             custom_emoji_asked: false,
+            notifier: Notifier::default(),
         }
     }
 
@@ -476,6 +484,19 @@ impl App {
                     e.error = Some(error);
                     e.saving = false;
                 }
+            }
+            // A notice that arrives as the session ends is dropped.
+            Message::Engine(Output::Notify(notice)) if self.logged_in() => {
+                return self.notifier.show(notice);
+            }
+            Message::Engine(Output::Notify(_)) => {}
+            Message::NoticeClicked(notice) => {
+                self.send(Intent::OpenNotice {
+                    channel_id: notice.channel_id,
+                    team_id: notice.team_id,
+                    root_id: notice.root_id,
+                });
+                return iced::window::latest().and_then(iced::window::gain_focus);
             }
             Message::LoginServer(s) => self.login.server = s,
             Message::LoginUser(s) => self.login.login_id = s,

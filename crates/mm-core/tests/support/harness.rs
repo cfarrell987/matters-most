@@ -63,6 +63,15 @@ pub fn posted(p: &Post) -> String {
     json!({"event":"posted","data":{"post": serde_json::to_string(p).unwrap()},"seq":1}).to_string()
 }
 
+/// A `posted` frame with extra `data` fields (`mentions`, `channel_type`, …).
+pub fn posted_with(p: &Post, extra: serde_json::Value) -> String {
+    let mut data = json!({"post": serde_json::to_string(p).unwrap()});
+    if let (Some(data), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+        data.extend(extra.clone());
+    }
+    json!({"event":"posted","data":data,"seq":1}).to_string()
+}
+
 pub fn ok_json(v: impl serde::Serialize) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(v)
 }

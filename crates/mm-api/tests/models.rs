@@ -216,3 +216,35 @@ fn client_config_typing_fields() {
     assert_eq!(c.typing_interval_ms, "5000");
     assert_eq!(ClientConfig::default().typing_interval_ms, "");
 }
+
+#[test]
+fn user_notify_props_decode() {
+    let u: User = serde_json::from_str(
+        r#"{"id":"u1","notify_props":{"channel":"true","comments":"never","desktop":"mention",
+            "desktop_sound":"true","desktop_threads":"all","first_name":"false","mention_keys":""}}"#,
+    )
+    .unwrap();
+    assert_eq!(u.notify_props.desktop, "mention");
+    assert_eq!(u.notify_props.channel, "true");
+    assert_eq!(u.notify_props.desktop_sound, "true");
+    assert_eq!(u.notify_props.mention_keys, "");
+}
+
+#[test]
+fn member_notify_props_decode() {
+    let m: ChannelMember = serde_json::from_str(
+        r#"{"channel_id":"c1","notify_props":{"channel_auto_follow_threads":"off","desktop":"default",
+            "email":"default","ignore_channel_mentions":"default","mark_unread":"all","push":"default"}}"#,
+    )
+    .unwrap();
+    assert_eq!(m.notify_props.desktop, "default");
+    assert_eq!(m.notify_props.mark_unread, "all");
+    assert_eq!(m.notify_props.ignore_channel_mentions, "default");
+    assert_eq!(m.notify_props.desktop_sound, "");
+}
+
+#[test]
+fn client_config_username_override() {
+    let c: ClientConfig = serde_json::from_str(r#"{"EnablePostUsernameOverride":"true"}"#).unwrap();
+    assert_eq!(c.enable_post_username_override, "true");
+}

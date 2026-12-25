@@ -266,6 +266,7 @@ fn typing_cleared_by_posted() {
         post: p,
         mentions: vec![],
         team_id: String::new(),
+        meta: Default::default(),
     };
     let mut reply = post("p2", "bob");
     reply.root_id = "r1".into();

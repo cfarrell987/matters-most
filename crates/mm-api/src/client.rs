@@ -461,6 +461,19 @@ impl Client {
         self.get(&format!("channels/{channel_id}/members/me")).await
     }
 
+    /// Patches my notify props for a channel (`desktop`, `mark_unread`, …).
+    pub async fn update_channel_notify_props(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        props: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        let path = format!("channels/{channel_id}/members/{user_id}/notify_props");
+        self.put::<_, serde_json::Value>(&path, props)
+            .await
+            .map(|_| ())
+    }
+
     /// Marks `channel_id` as viewed (read), optionally also closing `prev_channel_id`.
     pub async fn view_channel(
         &self,

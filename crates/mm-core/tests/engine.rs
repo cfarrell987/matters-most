@@ -662,7 +662,7 @@ async fn initial_load_builds_sections_from_categories() {
         .await;
     Mock::given(method("POST"))
         .and(path(STATUS_PATH))
-        .and(body_json(json!(["u_bob"])))
+        .and(body_json(json!(["u_bob", "u_me"])))
         .respond_with(ok_json(vec![UserStatus {
             user_id: "u_bob".into(),
             status: "away".into(),

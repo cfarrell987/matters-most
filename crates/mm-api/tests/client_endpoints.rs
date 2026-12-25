@@ -38,7 +38,8 @@ async fn me_decodes_user() {
             username: "uu1".into(),
             first_name: "A".into(),
             last_name: "B".into(),
-            nickname: "".into()
+            nickname: "".into(),
+            ..Default::default()
         }
     );
 }

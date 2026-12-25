@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::notify::Notice;
 use crate::rich::MediaKey;
 use crate::settings::ReplyMode;
 use crate::view::ViewModel;
@@ -71,6 +72,13 @@ pub enum Intent {
     },
     /// Fetch the server's custom emoji; a no-op once loaded.
     LoadCustomEmoji,
+    /// A notification was clicked: show its channel (switching team when
+    /// `team_id` is set and not current), then its thread.
+    OpenNotice {
+        channel_id: String,
+        team_id: String,
+        root_id: Option<String>,
+    },
 }
 
 /// Hand-written so the password and MFA code never show up in `Debug` output.
@@ -143,6 +151,16 @@ impl fmt::Debug for Intent {
                 .field("root_id", root_id)
                 .finish(),
             Intent::LoadCustomEmoji => f.write_str("LoadCustomEmoji"),
+            Intent::OpenNotice {
+                channel_id,
+                team_id,
+                root_id,
+            } => f
+                .debug_struct("OpenNotice")
+                .field("channel_id", channel_id)
+                .field("team_id", team_id)
+                .field("root_id", root_id)
+                .finish(),
         }
     }
 }
@@ -169,6 +187,8 @@ pub enum Output {
         text: String,
         error: String,
     },
+    /// Show a desktop notification.
+    Notify(Notice),
 }
 
 #[cfg(test)]

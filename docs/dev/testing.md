@@ -171,6 +171,29 @@ Not run: the account-scoped toggle under `default_on` (engine tests cover the pr
 
 Picker names: of the 1,870 non-skin-tone emoji in the `emojis` crate, the server rejects every shortcode for 160 (mostly emoji from Unicode 12 and later, plus a few names that differ from Mattermost's). Picking one of those shows "Couldn't add the reaction". The fix is to ship Mattermost's own system-emoji name table.
 
+## Plan 5 smoke results
+
+2026-12-25, release builds at 34d3759 and d4f4061, alice against the 11.4 test server (`CollapsedThreads: always_on`, alice's user desktop level `mention`) on a Cinnamon X11 session. admin acted through REST; xdotool minimised or raised the window. Each notification was read off the session bus with `dbus-monitor "interface='org.freedesktop.Notifications'"`.
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| A plain post in an unopened channel is silent | PASS | |
+| `@alice` in another channel notifies | PASS | "Town Square" / "@admin: smoke @alice hello" (Markdown stripped) |
+| A DM notifies | PASS | "Direct Message" / "@admin: smoke dm" |
+| The first DM from a brand-new partner notifies | PASS | The channel wasn't loaded; the membership was fetched first |
+| A GM at channel level `default` notifies without a mention | PASS | The webapp's GM rule: `default` + user `mention` counts as `all` |
+| A GM at channel level `mention`: plain is silent, `@alice` notifies | PASS | The server's `mentions` lists every GM member, so the key match decides |
+| A muted channel: a mention is silent | PASS | `mark_unread: mention`, applied live from `channel_member_updated` |
+| DND: a mention is silent; back online it notifies | PASS | Applied live from `status_change` |
+| A reply in a followed thread notifies "Reply in Town Square" (channel level `all`) | PASS | |
+| A reply in an unfollowed thread is silent | PASS after fix d4f4061 | The server omits `followers` when nobody follows; it was read as "unknown" and notified |
+| Focused on the channel: a mention there is silent; minimised, it notifies | PASS | |
+| Clicking raises the window and opens the channel and the thread | PASS | `ActionInvoked(id, "default")` emitted on the session bus; a real mouse click on the bubble wasn't tried |
+| Hints: `default`/`Open` action, `category: im.received`, `sound-name: message-new-instant` | PASS | |
+| Ten notifications: RSS and threads | PASS | 113,980 → 114,176 kB, 50 → 50 threads, unchanged 20 s later |
+
+Not checked here: Windows and macOS (only the Linux target is installed, so their `cfg` branches weren't even type-checked), a Wayland session, and a desktop with no notification daemon (unit-tested: a show failure only logs a warning).
+
 ## Baseline: official desktop app vs matters-most
 
 2026-12-24. matters-most at 5644f82 (release). Official Mattermost Desktop v6.3.2 (Electron 43), built from source and run isolated from the owner's own install: fake HOME and XDG folders, its own `--dataDir`, basic password store, autostart off (`~/dev/mm-baseline/run-baseline.sh`).

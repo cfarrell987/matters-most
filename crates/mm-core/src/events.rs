@@ -1,12 +1,13 @@
 //! Applies WebSocket events to the store. Pure: no I/O; follow-up REST work
 //! is returned as `Effect`s for the engine to run.
 
-use mm_api::{Channel, Post, SidebarCategory, WsEvent};
+use mm_api::{Channel, Post, PostedMeta, SidebarCategory, WsEvent};
 
+use crate::notify::{Notice, decide};
 use crate::store::Store;
 
 /// REST work an event calls for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Fetch a channel and my membership, list it, then refetch categories.
     FetchChannel(String),
@@ -24,6 +25,16 @@ pub enum Effect {
     RefreshThreadTotals,
     /// Fetch a followed thread whose root isn't stored.
     FetchThread(String),
+    /// Show a desktop notification.
+    Notify(Notice),
+    /// A new post in a channel that isn't loaded: fetch my membership, then
+    /// decide whether it notifies.
+    NotifyUnloaded {
+        post: Box<Post>,
+        mentions: Vec<String>,
+        meta: PostedMeta,
+        team_id: String,
+    },
 }
 
 fn is_me(store: &Store, user_id: &str) -> bool {
@@ -41,19 +52,32 @@ fn remove(store: &mut Store, channel_id: &str) -> Vec<Effect> {
     }
 }
 
-fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> Vec<Effect> {
+fn posted(
+    store: &mut Store,
+    post: Post,
+    mentions: Vec<String>,
+    team_id: String,
+    meta: PostedMeta,
+) -> Vec<Effect> {
     let channel_id = post.channel_id.clone();
     store
         .typing
         .clear_user(&channel_id, &post.root_id, &post.user_id);
     let Some(channel) = store.channels.get(&channel_id) else {
         // Not loaded: a new DM/GM, a channel just joined, or another team's.
-        let here = team_id.is_empty() || store.current_team.as_deref() == Some(team_id);
-        return vec![if here {
+        let here = team_id.is_empty() || store.current_team.as_deref() == Some(&team_id);
+        let fetch = if here {
             Effect::FetchChannel(channel_id)
         } else {
             Effect::RefreshTeamUnreads
-        }];
+        };
+        let notify = Effect::NotifyUnloaded {
+            post: Box::new(post),
+            mentions,
+            meta,
+            team_id,
+        };
+        return vec![fetch, notify];
     };
     let other_team = !channel.team_id.is_empty()
         && store.current_team.as_deref() != Some(channel.team_id.as_str());
@@ -61,8 +85,14 @@ fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> 
     let counted = post.create_at <= channel.last_post_at;
     let mine = is_me(store, &post.user_id);
     let is_new = store.upsert_post(post.clone());
+    let mut notice = None;
     if is_new && !counted {
-        store.apply_posted(&post, mentions);
+        store.apply_posted(&post, &mentions);
+        let member = store.members.get(&channel_id);
+        match decide(store, &post, &mentions, &meta, member, &team_id) {
+            Ok(n) => notice = Some(Effect::Notify(n)),
+            Err(skip) => tracing::debug!(post = %post.id, ?skip, "no notification"),
+        }
     }
     if is_new && !post.root_id.is_empty() {
         store.apply_reply(&post, 1);
@@ -78,6 +108,7 @@ fn posted(store: &mut Store, post: Post, mentions: &[String], team_id: &str) -> 
     if is_new && store.focused && !mine && store.open_thread.as_ref() == Some(&post.root_id) {
         effects.push(Effect::MarkThreadRead(post.root_id));
     }
+    effects.extend(notice);
     effects
 }
 
@@ -131,7 +162,8 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             post,
             mentions,
             team_id,
-        } => posted(store, post, &mentions, &team_id),
+            meta,
+        } => posted(store, post, mentions, team_id, meta),
         WsEvent::PostEdited(post) => {
             // Edit events may omit the thread fields: only a non-zero count
             // is news.
@@ -221,6 +253,14 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             store.apply_typing(&channel_id, &parent_id, &user_id);
             Vec::new()
         }
+        WsEvent::UserUpdated(user) => {
+            store.apply_user_updated(user);
+            Vec::new()
+        }
+        WsEvent::ChannelMemberUpdated(member) => {
+            store.apply_member_updated(member);
+            Vec::new()
+        }
         WsEvent::Other(_) => Vec::new(),
     }
 }
@@ -293,18 +333,26 @@ mod tests {
         }
     }
 
+    /// The effects without notification ones, which `notify` tests cover.
+    fn no_notify(fx: Vec<Effect>) -> Vec<Effect> {
+        fx.into_iter()
+            .filter(|e| !matches!(e, Effect::Notify(_) | Effect::NotifyUnloaded { .. }))
+            .collect()
+    }
+
     fn posted(p: Post, team_id: &str) -> WsEvent {
         WsEvent::Posted {
             post: p,
             mentions: vec!["me".into()],
             team_id: team_id.into(),
+            meta: Default::default(),
         }
     }
 
     #[test]
     fn posted_for_unknown_dm_fetches_channel() {
         let mut s = store();
-        let fx = apply_event(&mut s, posted(post("p1", "dm1", "bob"), ""));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "dm1", "bob"), "")));
         assert_eq!(fx, [Effect::FetchChannel("dm1".into())]);
         assert!(!s.posts.contains_key("p1"));
         assert!(s.counted_posts.is_empty());
@@ -313,14 +361,17 @@ mod tests {
     #[test]
     fn posted_for_unknown_channel_in_current_team_fetches_channel() {
         let mut s = store();
-        let fx = apply_event(&mut s, posted(post("p1", "new", "bob"), "t1"));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "new", "bob"), "t1")));
         assert_eq!(fx, [Effect::FetchChannel("new".into())]);
     }
 
     #[test]
     fn posted_for_other_team_refreshes_team_unreads() {
         let mut s = store();
-        let fx = apply_event(&mut s, posted(post("p1", "elsewhere", "bob"), "t2"));
+        let fx = no_notify(apply_event(
+            &mut s,
+            posted(post("p1", "elsewhere", "bob"), "t2"),
+        ));
         assert_eq!(fx, [Effect::RefreshTeamUnreads]);
         assert!(!s.posts.contains_key("p1"));
     }
@@ -329,14 +380,14 @@ mod tests {
     fn posted_in_known_channel_of_other_team_refreshes_team_unreads() {
         let mut s = store();
         s.channels.get_mut("c2").unwrap().team_id = "t2".into();
-        let fx = apply_event(&mut s, posted(post("p1", "c2", "bob"), "t2"));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "c2", "bob"), "t2")));
         assert_eq!(fx, [Effect::FetchMissingUsers, Effect::RefreshTeamUnreads]);
     }
 
     #[test]
     fn posted_in_open_focused_channel_marks_viewed() {
         let mut s = store();
-        let fx = apply_event(&mut s, posted(post("p1", "c1", "bob"), "t1"));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "c1", "bob"), "t1")));
         assert_eq!(
             fx,
             [Effect::FetchMissingUsers, Effect::MarkViewed("c1".into())]
@@ -345,7 +396,7 @@ mod tests {
         assert_eq!(s.channels["c1"].total_msg_count, 6);
         assert!(!s.channel_unread("c1").unread);
         // The same post again is neither recounted nor re-marked.
-        let fx = apply_event(&mut s, posted(post("p1", "c1", "bob"), "t1"));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "c1", "bob"), "t1")));
         assert_eq!(fx, [Effect::FetchMissingUsers]);
         assert_eq!(s.channels["c1"].total_msg_count, 6);
     }
@@ -366,7 +417,7 @@ mod tests {
     #[test]
     fn posted_by_me_in_open_channel_does_not_mark_viewed() {
         let mut s = store();
-        let fx = apply_event(&mut s, posted(post("p1", "c1", "me"), "t1"));
+        let fx = no_notify(apply_event(&mut s, posted(post("p1", "c1", "me"), "t1")));
         assert_eq!(fx, [Effect::FetchMissingUsers]);
         // Unfocused: someone else's post stays unread and is not marked.
         s.focused = false;
@@ -374,7 +425,7 @@ mod tests {
             create_at: 101,
             ..post("p2", "c1", "bob")
         };
-        let fx = apply_event(&mut s, posted(p2, "t1"));
+        let fx = no_notify(apply_event(&mut s, posted(p2, "t1")));
         assert_eq!(fx, [Effect::FetchMissingUsers]);
         assert!(s.channel_unread("c1").unread);
         assert_eq!(s.channel_unread("c1").mentions, 1);
