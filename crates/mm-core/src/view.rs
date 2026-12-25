@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mm_api::{ChannelType, Post};
+use mm_api::{ChannelType, CustomEmoji, Post};
 
 use crate::media::MediaState;
 use crate::rich::{MediaKey, RichPost};
@@ -13,7 +13,10 @@ use crate::sidebar::{
 };
 use crate::store::Store;
 
+mod interactions;
 mod threads;
+pub use interactions::{ReactionChip, reacted_by, typing_line};
+use interactions::{body_with_chip_media, channel_typing, post_actions, reaction_chips};
 pub use threads::*;
 use threads::{reply_context, thread_pane, thread_summary, threads_entry, threads_view};
 
@@ -72,6 +75,13 @@ pub struct PostItem {
     pub thread: Option<ThreadSummary>,
     /// Inline mode: what a reply answers.
     pub reply_to: Option<ReplyContext>,
+    pub reactions: Vec<ReactionChip>,
+    /// The post has been edited (`edit_at > 0`).
+    pub edited: bool,
+    pub can_edit: bool,
+    pub can_delete: bool,
+    /// A root's known reply count, for the delete prompt; 0 for replies.
+    pub reply_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +108,10 @@ pub struct ViewModel {
     pub threads_view: Option<ThreadsView>,
     /// The sidebar's Threads entry: Collapsed mode with an inbox only.
     pub threads_entry: Option<ThreadsEntry>,
+    /// Who is typing in the open channel.
+    pub typing: Option<String>,
+    pub quick_reactions: Vec<String>,
+    pub custom_emoji: Arc<Vec<CustomEmoji>>,
 }
 
 /// Builds a snapshot from the store and the shared `media` snapshot. Posts
@@ -162,6 +176,9 @@ pub fn build_view(
         thread_pane: thread_pane(store),
         threads_view: threads_view(store, collapsed),
         threads_entry: threads_entry(store, collapsed),
+        typing: channel_typing(store, mode),
+        quick_reactions: store.quick_reactions(),
+        custom_emoji: Arc::clone(&store.custom_emoji),
     }
 }
 
@@ -199,16 +216,23 @@ pub(crate) fn post_rows<'a>(
 
 /// A row without thread decoration; `None` while the post has no parsed body.
 pub(crate) fn post_item(store: &Store, p: &Post, continuation: bool) -> Option<PostItem> {
+    let reactions = reaction_chips(store, p);
+    let (can_edit, can_delete, reply_count) = post_actions(store, p);
     Some(PostItem {
         id: p.id.clone(),
         author: username(store, &p.user_id),
         create_at: p.create_at,
-        body: Arc::clone(store.rich.get(&p.id)?),
+        body: body_with_chip_media(Arc::clone(store.rich.get(&p.id)?), &reactions),
         continuation,
         is_system: p.kind.starts_with("system_"),
         root_id: p.root_id.clone(),
         thread: None,
         reply_to: None,
+        reactions,
+        edited: p.edit_at > 0,
+        can_edit,
+        can_delete,
+        reply_count,
     })
 }
 

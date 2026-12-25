@@ -456,6 +456,11 @@ fn view_with_media(keys: &[MediaKey], media: Vec<(MediaKey, MediaState)>) -> Vie
             root_id: String::new(),
             thread: None,
             reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            can_edit: false,
+            can_delete: false,
+            reply_count: 0,
         }],
         media: Arc::new(media.into_iter().collect()),
         ..logged_in_view()
@@ -908,6 +913,7 @@ fn pane(root: &str) -> mm_core::ThreadPane {
         replies: vec![],
         following: Some(false),
         loading: false,
+        typing: None,
     }
 }
 

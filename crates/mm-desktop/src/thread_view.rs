@@ -207,6 +207,11 @@ mod tests {
             root_id: String::new(),
             thread: None,
             reply_to: None,
+            reactions: Vec::new(),
+            edited: false,
+            can_edit: false,
+            can_delete: false,
+            reply_count: 0,
         };
         assert_eq!(thread_target(&root), "r");
         let reply = PostItem {

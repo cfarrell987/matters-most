@@ -179,6 +179,11 @@ fn post_body_builds_every_block_kind() {
         root_id: String::new(),
         thread: None,
         reply_to: None,
+        reactions: Vec::new(),
+        edited: false,
+        can_edit: false,
+        can_delete: false,
+        reply_count: 0,
     };
     let vm = mm_core::ViewModel {
         session: mm_core::SessionState::Starting,
@@ -197,6 +202,9 @@ fn post_body_builds_every_block_kind() {
         thread_pane: None,
         threads_view: None,
         threads_entry: None,
+        typing: None,
+        quick_reactions: Vec::new(),
+        custom_emoji: Default::default(),
     };
     let file_key = MediaKey::External("https://i.example/f.png".into());
     let mut post = post;

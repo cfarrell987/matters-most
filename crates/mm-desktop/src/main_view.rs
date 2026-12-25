@@ -750,6 +750,9 @@ mod tests {
             thread_pane: None,
             threads_view: None,
             threads_entry: None,
+            typing: None,
+            quick_reactions: Vec::new(),
+            custom_emoji: Default::default(),
         };
         assert_eq!(rows(&vm, &section).len(), 1);
     }

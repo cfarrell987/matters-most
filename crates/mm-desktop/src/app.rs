@@ -271,6 +271,9 @@ fn starting_view() -> ViewModel {
         thread_pane: None,
         threads_view: None,
         threads_entry: None,
+        typing: None,
+        quick_reactions: Vec::new(),
+        custom_emoji: Default::default(),
     }
 }
 
