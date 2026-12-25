@@ -99,6 +99,7 @@ impl Store {
     pub fn apply_client_config(&mut self, config: &ClientConfig) {
         self.edit_limit_secs = config.post_edit_time_limit.trim().parse().unwrap_or(-1);
         self.typing_enabled = config.enable_user_typing_messages != "false";
+        self.username_override = config.enable_post_username_override == "true";
         self.typing_interval = match config.typing_interval_ms.trim().parse::<u64>() {
             Ok(ms) if ms > 0 => Duration::from_millis(ms),
             _ => DEFAULT_TYPING_INTERVAL,

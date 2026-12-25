@@ -58,6 +58,9 @@ pub struct Store {
     pub edit_limit_secs: i64,
     pub typing_enabled: bool,
     pub typing_interval: Duration,
+    /// The server's `EnablePostUsernameOverride`: webhook posts may name
+    /// themselves.
+    pub username_override: bool,
 }
 
 impl Default for Store {
@@ -94,6 +97,7 @@ impl Default for Store {
             edit_limit_secs: -1,
             typing_enabled: true,
             typing_interval: crate::interactions::DEFAULT_TYPING_INTERVAL,
+            username_override: false,
         }
     }
 }
