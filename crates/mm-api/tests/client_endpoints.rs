@@ -440,3 +440,109 @@ async fn save_preferences_puts_array() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn add_reaction_posts_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/reactions"))
+        .and(body_json(
+            json!({"user_id": "u1", "post_id": "p1", "emoji_name": "smile"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"user_id": "u1", "post_id": "p1", "emoji_name": "smile", "create_at": 8}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let got = client(&server)
+        .add_reaction("u1", "p1", "smile")
+        .await
+        .unwrap();
+    assert_eq!((got.emoji_name.as_str(), got.create_at), ("smile", 8));
+}
+
+#[tokio::test]
+async fn remove_reaction_encodes_plus() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(&server)
+        .remove_reaction("u1", "p1", "+1")
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests[0]
+            .url
+            .path()
+            .ends_with("/users/u1/posts/p1/reactions/%2B1")
+    );
+}
+
+#[tokio::test]
+async fn patch_post_puts_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v4/posts/p1/patch"))
+        .and(body_json(json!({"message": "new"})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"id": "p1", "message": "new", "edit_at": 5, "channel_id": "c1"}),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let got = client(&server).patch_post("p1", "new").await.unwrap();
+    assert_eq!((got.message.as_str(), got.edit_at), ("new", 5));
+}
+
+#[tokio::test]
+async fn delete_post_deletes() {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path("/api/v4/posts/p1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(&server).delete_post("p1").await.unwrap();
+}
+
+#[tokio::test]
+async fn publish_typing_posts_parent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/users/u1/typing"))
+        .and(body_json(json!({"channel_id": "c1", "parent_id": "r1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "OK"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client(&server)
+        .publish_typing("u1", "c1", "r1")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn custom_emoji_pages() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v4/emoji"))
+        .and(query_param("page", "1"))
+        .and(query_param("per_page", "200"))
+        .and(query_param("sort", "name"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([{"id": "e1", "name": "party"}])),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let got = client(&server).custom_emoji(1, 200).await.unwrap();
+    assert_eq!(got[0].name, "party");
+}

@@ -177,3 +177,42 @@ fn post_thread_fields_default_when_absent() {
     let l: PostList = serde_json::from_str(r#"{"order":[],"posts":{}}"#).unwrap();
     assert!(!l.has_next);
 }
+
+#[test]
+fn post_reactions_decode() {
+    let p: Post = serde_json::from_str(
+        r#"{"id":"p1","edit_at":9,"metadata":{"reactions":[{"user_id":"u1","post_id":"p1","emoji_name":"+1","create_at":4,"remote_id":"x"}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(p.edit_at, 9);
+    assert_eq!(
+        p.metadata.reactions,
+        vec![Reaction {
+            user_id: "u1".into(),
+            post_id: "p1".into(),
+            emoji_name: "+1".into(),
+            channel_id: String::new(),
+            create_at: 4,
+        }]
+    );
+}
+
+#[test]
+fn post_reactions_null_is_empty() {
+    let p: Post = serde_json::from_str(r#"{"id":"p1","metadata":{"reactions":null}}"#).unwrap();
+    assert!(p.metadata.reactions.is_empty());
+    let p: Post = serde_json::from_str(r#"{"id":"p1"}"#).unwrap();
+    assert_eq!(p.edit_at, 0);
+}
+
+#[test]
+fn client_config_typing_fields() {
+    let c: ClientConfig = serde_json::from_str(
+        r#"{"PostEditTimeLimit":"-1","EnableUserTypingMessages":"true","TimeBetweenUserTypingUpdatesMilliseconds":"5000"}"#,
+    )
+    .unwrap();
+    assert_eq!(c.post_edit_time_limit, "-1");
+    assert_eq!(c.enable_user_typing_messages, "true");
+    assert_eq!(c.typing_interval_ms, "5000");
+    assert_eq!(ClientConfig::default().typing_interval_ms, "");
+}

@@ -621,3 +621,72 @@ async fn live_thread_ws_events() {
     .await;
     assert!(thread.reply_count >= 1);
 }
+
+async fn raw_get_post(url: &str, token: &str, id: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{url}/api/v4/posts/{id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn live_reactions_edit_delete() {
+    let Some(url) = live_url() else { return };
+    let alice = alice_client(&url).await;
+    let me = alice.me().await.unwrap().id;
+    let channel = town_square_id(&alice).await;
+    let post = alice
+        .create_post(&channel, "live reactions", None)
+        .await
+        .unwrap();
+    let token = alice.token().unwrap().to_string();
+    let reactions = || async {
+        raw_get_post(&url, &token, &post.id)
+            .await
+            .json::<mm_api::Post>()
+            .await
+            .unwrap()
+            .metadata
+            .reactions
+    };
+
+    let added = alice.add_reaction(&me, &post.id, "+1").await.unwrap();
+    assert_eq!(added.emoji_name, "+1");
+    assert_eq!(reactions().await.len(), 1);
+    alice.remove_reaction(&me, &post.id, "+1").await.unwrap();
+    assert!(reactions().await.is_empty());
+
+    let edited = alice
+        .patch_post(&post.id, "live reactions v2")
+        .await
+        .unwrap();
+    assert!(edited.edit_at > 0);
+    alice.delete_post(&post.id).await.unwrap();
+    assert_eq!(raw_get_post(&url, &token, &post.id).await.status(), 404);
+}
+
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn live_typing_event() {
+    let Some(url) = live_url() else { return };
+    let admin = admin_client(&url).await;
+    let alice = alice_client(&url).await;
+    let admin_id = admin.me().await.unwrap().id;
+    let channel = town_square_id(&alice).await;
+
+    let mut ws = alice.websocket().await.unwrap();
+    admin.publish_typing(&admin_id, &channel, "").await.unwrap();
+    let (got_channel, user) = wait_for(&mut ws, 10, "Typing", |e| match e {
+        WsEvent::Typing {
+            channel_id,
+            user_id,
+            ..
+        } if user_id == admin_id => Some((channel_id, user_id)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((got_channel, user), (channel, admin_id));
+}

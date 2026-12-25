@@ -199,6 +199,10 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
         event @ (WsEvent::ThreadUpdated { .. }
         | WsEvent::ThreadFollowChanged { .. }
         | WsEvent::ThreadReadChanged { .. }) => store.apply_thread_event(event),
+        // Handled in Plan 4b's interactions work.
+        WsEvent::ReactionAdded(_) | WsEvent::ReactionRemoved(_) | WsEvent::Typing { .. } => {
+            Vec::new()
+        }
         WsEvent::Other(_) => Vec::new(),
     }
 }
@@ -620,6 +624,6 @@ mod tests {
             connection_id: "x".into(),
         };
         assert_eq!(apply_event(&mut s, hello), [Effect::RefreshTeamUnreads]);
-        assert!(apply_event(&mut s, WsEvent::Other("typing".into())).is_empty());
+        assert!(apply_event(&mut s, WsEvent::Other("emoji_added".into())).is_empty());
     }
 }

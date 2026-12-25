@@ -11,7 +11,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::ApiError;
-use crate::models::{Channel, Post, Preference, SidebarCategory, UserThread};
+use crate::models::{Channel, Post, Preference, Reaction, SidebarCategory, UserThread};
 
 /// Installs the process-wide rustls CryptoProvider (aws-lc-rs, the one reqwest
 /// uses) exactly once. Both aws-lc-rs and ring are compiled in, so rustls
@@ -38,6 +38,14 @@ pub enum WsEvent {
     },
     PostEdited(Post),
     PostDeleted(Post),
+    ReactionAdded(Reaction),
+    ReactionRemoved(Reaction),
+    /// Someone is typing; `parent_id` is `""` for the channel itself.
+    Typing {
+        channel_id: String,
+        parent_id: String,
+        user_id: String,
+    },
     ChannelsViewed {
         times: HashMap<String, i64>,
     },
@@ -124,6 +132,18 @@ fn decode_inner_or_object<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// A reaction event's payload; an empty `channel_id` takes the broadcast's.
+fn decode_reaction(
+    data: &serde_json::Value,
+    broadcast: &serde_json::Value,
+) -> Result<Reaction, ApiError> {
+    let mut reaction: Reaction = decode_inner_or_object(data, "reaction")?;
+    if reaction.channel_id.is_empty() {
+        reaction.channel_id = string_in(broadcast, "channel_id");
+    }
+    Ok(reaction)
+}
+
 fn int_in(value: &serde_json::Value, name: &str) -> i64 {
     value
         .get(name)
@@ -189,6 +209,13 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
         }
         "post_edited" => WsEvent::PostEdited(decode_post(data)?),
         "post_deleted" => WsEvent::PostDeleted(decode_post(data)?),
+        "reaction_added" => WsEvent::ReactionAdded(decode_reaction(data, broadcast)?),
+        "reaction_removed" => WsEvent::ReactionRemoved(decode_reaction(data, broadcast)?),
+        "typing" => WsEvent::Typing {
+            channel_id: string_in(broadcast, "channel_id"),
+            parent_id: str_field("parent_id"),
+            user_id: str_field("user_id"),
+        },
         "multiple_channels_viewed" => {
             let times = data
                 .get("channel_times")
