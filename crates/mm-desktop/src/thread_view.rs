@@ -2,11 +2,14 @@
 //! replies and a reply box. Also the text of thread summaries and reply
 //! labels the other views show.
 
-use iced::widget::{Space, button, column, container, row, rule, scrollable, text, text_input};
+use iced::widget::{
+    Space, button, column, container, row, rule, scrollable, stack, text, text_input,
+};
 use iced::{Center, Element, Fill, Length};
 use mm_core::{ModeScope, PostItem, ReplyContext, ThreadPane, ThreadSummary};
 
 use crate::app::Message;
+use crate::emoji_picker;
 use crate::main_view::{ListMessages, ROW_SPACING, Screen, bold, post_row, virtual_rows};
 
 pub const PANE_WIDTH: f32 = 400.0;
@@ -150,15 +153,21 @@ pub fn view<'a>(pane: &'a ThreadPane, screen: &Screen<'a>) -> Element<'a, Messag
             .on_submit_maybe((!screen.replying).then_some(Message::SubmitReply));
     }
 
-    column![
+    let pane = column![
         header,
         rule::horizontal(1),
         list,
         container(compose).padding(10)
     ]
     .width(Length::Fixed(PANE_WIDTH))
-    .height(Fill)
-    .into()
+    .height(Fill);
+    match screen.picker.filter(|p| p.in_pane) {
+        Some(p) => stack![pane, emoji_picker::overlay(p, vm, images)]
+            .width(Length::Fixed(PANE_WIDTH))
+            .height(Fill)
+            .into(),
+        None => pane.into(),
+    }
 }
 
 #[cfg(test)]

@@ -20,8 +20,10 @@ use mm_core::{
 };
 
 use crate::app::Message;
+use crate::emoji_picker::{self, Picker};
+use crate::reactions_view::{action_bar, chips, edited_marker};
 use crate::rich_view::{ImageHandles, post_body};
-use crate::thread_view::{self, mode_caption, reply_label, summary_text, thread_target};
+use crate::thread_view::{self, mode_caption, reply_label, summary_text};
 use crate::threads_list;
 use crate::virtual_list::{MEASURE_ANTICIPATE, Measured, Slot, anticipate_for, plan_ranges};
 
@@ -197,6 +199,8 @@ pub struct Screen<'a> {
     pub list: Measured<'a>,
     /// The thread pane's sensor state.
     pub thread_list: Measured<'a>,
+    /// The open emoji picker, drawn over the list it came from.
+    pub picker: Option<&'a Picker>,
 }
 
 pub fn view(screen: Screen<'_>) -> Element<'_, Message> {
@@ -507,15 +511,18 @@ fn centre<'a>(screen: &Screen<'a>) -> Element<'a, Message> {
             .on_submit_maybe((!screen.sending).then_some(Message::DraftSubmit));
     }
 
-    column![
+    let centre = column![
         header,
         rule::horizontal(1),
         list,
         container(compose).padding(10)
     ]
     .width(Fill)
-    .height(Fill)
-    .into()
+    .height(Fill);
+    match screen.picker.filter(|p| !p.in_pane) {
+        Some(p) => stack![centre, emoji_picker::overlay(p, vm, images)].into(),
+        None => centre.into(),
+    }
 }
 
 /// A spacer sensor's key: a hash of the first post it covers, so it needs
@@ -592,9 +599,9 @@ fn reply_line(context: &ReplyContext) -> Element<'_, Message> {
         .into()
 }
 
-/// A post's row. In the channel list (`in_channel`) it also shows its
-/// reply label or thread summary, and a Reply button while hovered; the
-/// thread pane shows the post alone.
+/// A post's row, with its reactions and an action bar while hovered. In
+/// the channel list (`in_channel`) it also shows its reply label or thread
+/// summary and the bar has Reply.
 pub fn post_row<'a>(
     post: &'a PostItem,
     vm: &'a ViewModel,
@@ -619,21 +626,21 @@ pub fn post_row<'a>(
         let time = text(format_time(post.create_at, &Local)).style(text::secondary);
         col = col.push(row![author, time].spacing(8).align_y(Center));
     }
-    if !in_channel {
-        return col.push(body).into();
+    if in_channel {
+        col = col.extend(post.reply_to.as_ref().map(reply_line));
     }
     col = col
-        .extend(post.reply_to.as_ref().map(reply_line))
         .push(body)
-        .extend(post.thread.as_ref().map(|s| summary_line(post, s)));
+        .extend(post.edited.then(edited_marker))
+        .extend(chips(post, images));
+    if in_channel {
+        col = col.extend(post.thread.as_ref().map(|s| summary_line(post, s)));
+    }
     if post.is_system {
         return col.into();
     }
-    let reply = button(text("Reply").size(12))
-        .padding([2, 8])
-        .style(button::secondary)
-        .on_press(Message::OpenThread(thread_target(post).to_string()));
-    hover(col, container(reply).width(Fill).align_x(Right))
+    let bar = action_bar(post, vm, images, in_channel);
+    hover(col, container(bar).width(Fill).align_x(Right))
 }
 
 fn footer<'a>(vm: &'a ViewModel, send_error: Option<&'a str>) -> Element<'a, Message> {

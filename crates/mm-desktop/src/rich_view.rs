@@ -28,7 +28,7 @@ const BOX_W: f32 = 400.0;
 const BOX_H: f32 = 300.0;
 /// Box of an image whose size is unknown.
 const UNKNOWN_H: f32 = 225.0;
-const EMOJI_SIZE: f32 = 18.0;
+pub const EMOJI_SIZE: f32 = 18.0;
 const JUMBO_SIZE: f32 = 32.0;
 const INDENT: f32 = 16.0;
 

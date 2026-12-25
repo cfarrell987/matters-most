@@ -1239,3 +1239,89 @@ fn pane_heights_are_kept_apart_and_reset_with_the_root() {
     assert!(app.thread_list.heights.is_empty());
     assert!(app.thread_list.visible.is_empty());
 }
+
+#[test]
+fn reaction_chip_mine_sends_remove() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::ReactionClicked {
+        post_id: "p1".into(),
+        emoji: "smile".into(),
+        mine: true,
+    });
+    match rx.try_recv() {
+        Ok(Intent::RemoveReaction { post_id, emoji }) => {
+            assert_eq!((post_id.as_str(), emoji.as_str()), ("p1", "smile"));
+        }
+        other => panic!("expected RemoveReaction, got {other:?}"),
+    }
+}
+
+#[test]
+fn reaction_chip_other_sends_add() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::ReactionClicked {
+        post_id: "p1".into(),
+        emoji: "smile".into(),
+        mine: false,
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p1" && emoji == "smile"
+    ));
+    let _ = app.update(Message::QuickReact {
+        post_id: "p2".into(),
+        emoji: "+1".into(),
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p2" && emoji == "+1"
+    ));
+}
+
+#[test]
+fn open_picker_sends_load_custom_emoji_and_sets_state() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: true,
+    });
+    assert!(matches!(rx.try_recv(), Ok(Intent::LoadCustomEmoji)));
+    let picker = app.picker.as_ref().expect("picker open");
+    assert_eq!(picker.post_id, "p1");
+    assert!(picker.in_pane);
+    assert_eq!(picker.tab, PickerTab::Recent);
+
+    let _ = app.update(Message::PickerQuery("smi".into()));
+    let _ = app.update(Message::PickerTab(PickerTab::Custom));
+    let picker = app.picker.as_ref().unwrap();
+    assert_eq!(picker.tab, PickerTab::Custom);
+    assert_eq!(picker.query, "");
+}
+
+#[test]
+fn picker_choose_adds_and_closes() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let _ = rx.try_recv();
+    let _ = app.update(Message::PickerChose("tada".into()));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Intent::AddReaction { post_id, emoji }) if post_id == "p1" && emoji == "tada"
+    ));
+    assert!(app.picker.is_none());
+}
+
+#[test]
+fn escape_closes_picker() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    assert!(app.picker_open());
+    let _ = app.update(Message::ClosePicker);
+    assert!(!app.picker_open());
+}

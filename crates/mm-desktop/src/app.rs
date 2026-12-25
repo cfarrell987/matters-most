@@ -13,6 +13,7 @@ use mm_core::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
 use crate::rich_view::{ImageHandles, safe_link};
@@ -60,6 +61,8 @@ pub struct App {
     open_url: fn(&str) -> io::Result<()>,
     /// The window's display scale factor, once known; sent to the engine.
     scale: Option<f32>,
+    /// The open emoji picker.
+    picker: Option<Picker>,
 }
 
 /// The keys of `post` a showing asks the engine for: absent ones (never
@@ -160,6 +163,27 @@ pub enum Message {
         first: String,
         range: Range<usize>,
     },
+    /// A reaction chip: removes my reaction when `mine`, else adds one.
+    ReactionClicked {
+        post_id: String,
+        emoji: String,
+        mine: bool,
+    },
+    /// A quick-reaction button in the hover bar.
+    QuickReact {
+        post_id: String,
+        emoji: String,
+    },
+    /// The hover bar's picker button; `in_pane` for the thread pane's list.
+    OpenPicker {
+        post_id: String,
+        in_pane: bool,
+    },
+    PickerQuery(String),
+    PickerTab(PickerTab),
+    PickerChose(String),
+    /// The picker's backdrop or Escape.
+    ClosePicker,
     /// A scroll that needs no action (`on_scroll` must always yield a message).
     Noop,
 }
@@ -238,6 +262,30 @@ impl fmt::Debug for Message {
                 .field("first", first)
                 .field("range", range)
                 .finish(),
+            Message::ReactionClicked {
+                post_id,
+                emoji,
+                mine,
+            } => f
+                .debug_struct("ReactionClicked")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .field("mine", mine)
+                .finish(),
+            Message::QuickReact { post_id, emoji } => f
+                .debug_struct("QuickReact")
+                .field("post_id", post_id)
+                .field("emoji", emoji)
+                .finish(),
+            Message::OpenPicker { post_id, in_pane } => f
+                .debug_struct("OpenPicker")
+                .field("post_id", post_id)
+                .field("in_pane", in_pane)
+                .finish(),
+            Message::PickerQuery(s) => f.debug_tuple("PickerQuery").field(s).finish(),
+            Message::PickerTab(t) => f.debug_tuple("PickerTab").field(t).finish(),
+            Message::PickerChose(s) => f.debug_tuple("PickerChose").field(s).finish(),
+            Message::ClosePicker => f.write_str("ClosePicker"),
             Message::Noop => f.write_str("Noop"),
         }
     }
@@ -298,6 +346,7 @@ impl App {
             measured_width: None,
             open_url: open_in_browser,
             scale: None,
+            picker: None,
         }
     }
 
@@ -481,9 +530,66 @@ impl App {
                 }
             }
             Message::SubmitReply => self.submit_reply(),
+            Message::ReactionClicked {
+                post_id,
+                emoji,
+                mine,
+            } => self.send(if mine {
+                Intent::RemoveReaction { post_id, emoji }
+            } else {
+                Intent::AddReaction { post_id, emoji }
+            }),
+            Message::QuickReact { post_id, emoji } => {
+                self.send(Intent::AddReaction { post_id, emoji });
+            }
+            Message::OpenPicker { post_id, in_pane } => {
+                self.send(Intent::LoadCustomEmoji);
+                self.picker = Some(Picker::new(post_id, in_pane));
+                return iced::widget::operation::focus(emoji_picker::SEARCH_ID);
+            }
+            Message::PickerQuery(query) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.query = query;
+                }
+                self.request_picker_media();
+            }
+            Message::PickerTab(tab) => {
+                if let Some(picker) = &mut self.picker {
+                    picker.tab = tab;
+                    picker.query.clear();
+                }
+                self.request_picker_media();
+            }
+            Message::PickerChose(emoji) => {
+                if let Some(picker) = self.picker.take() {
+                    self.send(Intent::AddReaction {
+                        post_id: picker.post_id,
+                        emoji,
+                    });
+                }
+            }
+            Message::ClosePicker => self.picker = None,
             Message::Noop => {}
         }
         Task::none()
+    }
+
+    pub fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    /// Asks for the images of the custom emoji the picker shows now.
+    fn request_picker_media(&self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        let keys: Vec<MediaKey> = emoji_picker::shown_media(picker, &self.view)
+            .into_iter()
+            .filter(|k| matches!(self.view.media.get(k), None | Some(MediaState::Ready(_))))
+            .collect();
+        if !keys.is_empty() {
+            self.send(Intent::LoadMedia(keys));
+        }
     }
 
     /// The open thread's reply draft.
@@ -597,6 +703,7 @@ impl App {
             self.send(Intent::WindowFocused(self.focused));
         }
         if was_in && !is_in {
+            self.picker = None;
             self.draft.clear();
             self.in_flight = None;
             self.send_error = None;
@@ -605,6 +712,7 @@ impl App {
         }
         if old.open_channel != new.open_channel {
             self.send_error = None;
+            self.picker = None;
         }
         let new = self.view.clone();
         let mut wanted = Vec::new();
@@ -629,9 +737,16 @@ impl App {
                     .invalidate(pane_posts(&new), &old.media, &new.media),
             );
         }
+        if self.picker.as_ref().is_some_and(|p| p.in_pane) && root(&old) != new_root {
+            self.picker = None;
+        }
         self.sync_list_width();
         if !wanted.is_empty() {
             self.send(Intent::LoadMedia(wanted));
+        }
+        // The custom emoji list arrives after the picker opens.
+        if !Arc::ptr_eq(&old.custom_emoji, &new.custom_emoji) {
+            self.request_picker_media();
         }
     }
 
@@ -731,6 +846,7 @@ impl App {
                 theme: self.theme.as_ref().unwrap_or(&FALLBACK_THEME),
                 list: self.list.measured(),
                 thread_list: self.thread_list.measured(),
+                picker: self.picker.as_ref(),
             }),
         }
     }
