@@ -7,6 +7,7 @@ use super::effects::{Throttle, now_ms};
 use super::{Engine, Output, describe};
 use crate::events::apply_event;
 use crate::interactions::DEFAULT_TYPING_INTERVAL;
+use crate::view::ConnState;
 
 const ADD_FAILED: &str = "Couldn't add the reaction";
 const REMOVE_FAILED: &str = "Couldn't remove the reaction";
@@ -94,9 +95,13 @@ impl Engine {
             pref.value.clone(),
         );
         self.emit();
-        if let Err(error) = client.save_preferences(me, &[pref]).await {
-            tracing::warn!(%error, "could not save recent emoji");
-        }
+        // In the background: the loop must not wait on the server for it.
+        let (client, me) = (client.clone(), me.to_string());
+        tokio::spawn(async move {
+            if let Err(error) = client.save_preferences(&me, &[pref]).await {
+                tracing::warn!(%error, "could not save recent emoji");
+            }
+        });
     }
 
     /// Saves an edit. The UI hears `EditOk`, or `EditFailed` with the text
@@ -161,7 +166,7 @@ impl Engine {
     /// Tells the server I'm typing, at most once per typing interval per
     /// (channel, thread). A failure only logs.
     pub(super) async fn typing(&mut self, channel_id: String, root_id: Option<String>) {
-        if !self.store.typing_enabled {
+        if !self.store.typing_enabled || self.conn != ConnState::Connected {
             return;
         }
         let Some((client, me)) = self.signed_in() else {
@@ -173,9 +178,12 @@ impl Engine {
         if !throttle.admit_or_drop((channel_id.clone(), parent.clone()), Instant::now()) {
             return;
         }
-        if let Err(error) = client.publish_typing(&me, &channel_id, &parent).await {
-            tracing::warn!(%error, "typing notice failed");
-        }
+        // In the background, so a slow server never holds up the loop.
+        tokio::spawn(async move {
+            if let Err(error) = client.publish_typing(&me, &channel_id, &parent).await {
+                tracing::warn!(%error, "typing notice failed");
+            }
+        });
     }
 
     /// Fetches the custom emoji list once: pages of 200, at most 5. A

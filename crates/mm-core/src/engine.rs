@@ -282,6 +282,8 @@ impl Engine {
                     Event::Timer(kind)
                 }
             };
+            // Typing changes nothing in the store, so it needs no new view.
+            let quiet = matches!(&event, Event::Intent(Intent::Typing { .. }));
             match event {
                 Event::Intent(intent) => self.handle_intent(intent).await,
                 Event::Ws(event) => self.handle_ws(*event).await,
@@ -289,7 +291,9 @@ impl Engine {
                 Event::Media(event) => self.media.handle(event),
                 Event::Shutdown => break,
             }
-            self.emit();
+            if !quiet {
+                self.emit();
+            }
         }
         tracing::debug!("engine stopped");
     }

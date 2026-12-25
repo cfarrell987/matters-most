@@ -515,9 +515,11 @@ async fn typing_throttled_per_channel_and_root() {
         tx.send(typing_intent(None)).unwrap();
     }
     settle(&tx, &mut rx).await;
+    wait_requests(&h.server, 1, is_typing).await;
     assert_eq!(count(&h.server, is_typing).await, 1);
     tx.send(typing_intent(Some("r1"))).unwrap();
     settle(&tx, &mut rx).await;
+    wait_requests(&h.server, 2, is_typing).await;
     assert_eq!(count(&h.server, is_typing).await, 2);
 
     let bodies: Vec<serde_json::Value> = h
@@ -611,4 +613,64 @@ async fn custom_emoji_loaded_once() {
     settle(&tx, &mut rx).await;
     let is_emoji = |r: &Request| r.method.as_str() == "GET" && r.url.path() == EMOJI_PATH;
     assert_eq!(count(&h.server, is_emoji).await, 1);
+}
+
+#[tokio::test]
+async fn typing_intent_emits_no_view() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path(TYPING_PATH))
+        .respond_with(ok_json(json!({ "status": "OK" })))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx, v) = sign_in_view(&h).await;
+    // Let the connection settle, then drain everything already queued.
+    if v.connection != mm_core::ConnState::Connected {
+        until_view(&mut rx, |v| v.connection == mm_core::ConnState::Connected).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while rx.try_recv().is_ok() {}
+
+    tx.send(typing_intent(None)).unwrap();
+    wait_requests(&h.server, 1, is_typing).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rx.try_recv().is_err(), "typing must not emit an Output");
+}
+
+#[tokio::test]
+async fn slow_typing_post_does_not_delay_send() {
+    let h = Harness::quiet().await;
+    mount_login_ok(&h.server).await;
+    mount_workspace(&h.server).await;
+    Mock::given(method("POST"))
+        .and(path(TYPING_PATH))
+        .respond_with(ok_json(json!({ "status": "OK" })).set_delay(Duration::from_secs(2)))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v4/posts"))
+        .respond_with(ok_json(post("p_new", "u_me", 900, "hi")))
+        .mount(&h.server)
+        .await;
+    let (tx, mut rx, v) = sign_in_view(&h).await;
+    if v.connection != mm_core::ConnState::Connected {
+        until_view(&mut rx, |v| v.connection == mm_core::ConnState::Connected).await;
+    }
+
+    let started = Instant::now();
+    tx.send(typing_intent(None)).unwrap();
+    tx.send(Intent::Send {
+        channel_id: "c_off".into(),
+        text: "hi".into(),
+        root_id: None,
+    })
+    .unwrap();
+    let send = |r: &Request| r.method.as_str() == "POST" && r.url.path() == "/api/v4/posts";
+    wait_requests(&h.server, 1, send).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "send waited behind the typing notice"
+    );
 }
