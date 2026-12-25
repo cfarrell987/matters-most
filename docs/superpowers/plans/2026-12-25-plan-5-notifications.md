@@ -30,7 +30,7 @@
   - `GET /channels/{id}/members/me` carries `notify_props`: `desktop` (`default`/`all`/`mention`/`none`), `desktop_sound` (`default`/`on`/`off`, may be absent), `mark_unread` (`all`, or `mention` when muted), `ignore_channel_mentions` (`default`/`on`/`off`).
   - The `posted` event's `data` holds `channel_display_name`, `channel_name`, `channel_type` (`O`/`P`/`D`/`G`), `sender_name` (`"@admin"`), `team_id`, `set_online`, and when set, `mentions` and `followers`. Both are JSON-array strings of user ids.
     - `mentions` holds my id for an explicit mention and for every DM. **For a GM it holds every member, mentioned or not.**
-    - `followers` holds the followers of the thread for a reply in a followed thread, when the server has CRT on. It is absent otherwise.
+    - `followers` holds the followers of the thread for a reply in a followed thread, when the server has CRT on. It is absent for a thread nobody follows (seen live for an unfollowed thread under `always_on`).
     - A DM's `channel_display_name` is the sender's `@username`.
   - `status_change` (`data.user_id`, `data.status`) reaches me for my own status: `online`, `away`, `dnd`, `offline`, `ooo`.
   - `user_updated`: `data.user` is a JSON object, with `notify_props` when it is me.
@@ -46,7 +46,7 @@
      - `none`: skip.
      - A GM at `mention`: notify only if my mention keys match the post's text (below).
      - `mention`: notify only if my id is in `mentions` or `followers`, or the channel is a DM.
-     - `all`, for a reply in collapsed mode: notify only if my id is in `followers`. When the event carries no `followers` (the server's CRT is off for me), skip this check.
+     - `all`, for a reply in collapsed mode: notify only if my id is in `followers`. The server leaves `followers` out when nobody follows, so absent means empty. The check is skipped only when the server's `CollapsedThreads` is `disabled` (no following at all; the collapsed view is local). *(Revised after the smoke test: treating absent `followers` as "unknown" notified for unfollowed threads.)*
   7. **Focus**: the window is focused and either:
      - the post is a reply in collapsed mode and its thread is open in the side pane; or
      - it isn't, and its channel is the open channel (not the Threads view).
@@ -95,7 +95,7 @@
 ## Review Focus
 
 1. **The first message of a brand-new DM** (or a post in another team's channel). Its channel isn't loaded, so `posted` returns early. It must still notify once, after my membership is fetched, and a muted channel in another team must stay silent. Test it in Task 3 (`new_dm_notifies_after_member_fetch`, `other_team_muted_channel_stays_silent`).
-2. **A GM at my default `mention` level.** The server's `mentions` lists every member, so trusting it would notify for every GM message. Only a real mention key match notifies. Test it in Task 2 (`gm_mention_level_needs_key_match`).
+2. **A GM at channel level `mention`.** The server's `mentions` lists every member, so trusting it would notify for every GM message. Only a real mention key match notifies. Test it in Task 2 (`gm_mention_level_needs_key_match`).
 3. **The same post twice** (a duplicate `posted` frame, or the WebSocket echo after a catch-up already fetched it). It never notifies twice, and a post fetched by REST never notifies. Test it in Task 3 (`duplicate_posted_notifies_once`, `caught_up_post_does_not_notify`).
 4. **DND set from another client while this one runs.** The next mention is silent with no restart, and turning DND off restores notifications. Test it in Task 3 (`status_change_dnd_silences`).
 5. **A notification daemon that isn't there** (a bare Wayland session with no daemon, or D-Bus refusing). Showing fails with a `warn!` and nothing else: no banner, no panic, no stuck task. Test it in Task 4 (`show_failure_is_logged_not_fatal`, with the backend behind a function pointer).
@@ -161,7 +161,8 @@
   - `mention_level_needs_my_id_or_dm`: `mentions` without me in an `O` channel → `NotMentioned`; with me → notifies; a `D` channel with empty `mentions` → notifies.
   - `gm_mention_level_needs_key_match`: a GM, member `mention`, `mentions` holding every member and message `"gm hello"` → `NotMentioned`; `"hi @Alice"` → notifies.
   - `gm_default_member_with_user_mention_is_all`: member `default`, user `mention`, a GM → notifies without a mention.
-  - `crt_reply_all_level_needs_following`: collapsed mode, member `all`, a reply with `followers: Some([])` → `NotFollowing`; `Some([me])` → notifies with `root_id == Some(root)` and title `"Reply in Town Square"`; `followers: None` → notifies.
+  - `crt_reply_all_level_needs_following`: collapsed mode, member `all`, a reply with `followers: Some([])` → `NotFollowing`; `Some([me])` → notifies with `root_id == Some(root)` and title `"Reply in Town Square"`; `followers: None` → `NotFollowing`.
+  - `crt_reply_without_server_threads_skips_follow_check`: server `disabled`, local Collapsed mode, `followers: None` → notifies.
   - `inline_mode_reply_is_a_channel_post`: Inline mode, the same reply → notifies with `root_id == None`.
   - `focus_rules`: focused, with `c1` open → `ChannelOpen`; unfocused → notifies; focused with the Threads view shown → notifies; a collapsed reply with its thread open → `ThreadOpen`; a collapsed reply with only its channel open → notifies.
   - `mention_key_boundaries`: `"@alice,"`, `"(@alice)"`, `"@alice_"` and `"@ALICE"` match `@alice`; `"@alicex"` and `"x@alice"` don't. The first-name key `Alice` doesn't match `"alice"`.
@@ -247,7 +248,7 @@ Not dispatched. The controller runs it after the final review.
   - A plain post in an unopened channel is silent at alice's `mention` level.
   - `@alice` in another channel notifies, with the title and body from the Global Constraints.
   - A DM notifies `"Direct Message"`. The first DM from a new partner also notifies.
-  - A GM `"gm hello"` is silent; `"@alice"` in the GM notifies.
+  - A GM at channel level `default` notifies for `"gm hello"` (the webapp's GM rule, with alice's user level `mention`). With the GM's level set to `mention`, `"gm hello"` is silent and `"@alice"` notifies.
   - Mute the channel from the REST API; a mention is silent. Unmute it.
   - Set DND; a mention is silent. Set online.
   - A reply in a followed thread at channel level `all` notifies `"Reply in …"`; an unfollowed one doesn't.
