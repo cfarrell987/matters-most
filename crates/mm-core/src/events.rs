@@ -131,6 +131,7 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             post,
             mentions,
             team_id,
+            ..
         } => posted(store, post, &mentions, &team_id),
         WsEvent::PostEdited(post) => {
             // Edit events may omit the thread fields: only a non-zero count
@@ -221,7 +222,10 @@ pub fn apply_event(store: &mut Store, event: WsEvent) -> Vec<Effect> {
             store.apply_typing(&channel_id, &parent_id, &user_id);
             Vec::new()
         }
-        WsEvent::Other(_) => Vec::new(),
+        // Notify props: applied from Plan 5 Task 3.
+        WsEvent::UserUpdated(_) | WsEvent::ChannelMemberUpdated(_) | WsEvent::Other(_) => {
+            Vec::new()
+        }
     }
 }
 
@@ -298,6 +302,7 @@ mod tests {
             post: p,
             mentions: vec!["me".into()],
             team_id: team_id.into(),
+            meta: Default::default(),
         }
     }
 

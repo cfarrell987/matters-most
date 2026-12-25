@@ -22,6 +22,25 @@ pub struct User {
     pub first_name: String,
     pub last_name: String,
     pub nickname: String,
+    /// Only filled for the signed-in user.
+    pub notify_props: UserNotifyProps,
+}
+
+/// My notification settings. All strings, as the server sends them.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UserNotifyProps {
+    /// `all`, `mention` or `none`.
+    pub desktop: String,
+    /// `"true"` or `"false"`.
+    pub desktop_sound: String,
+    pub desktop_threads: String,
+    /// `"true"`: `@channel`, `@all` and `@here` mention me.
+    pub channel: String,
+    /// `"true"`: my first name mentions me (case-sensitive).
+    pub first_name: String,
+    /// Comma-separated extra mention keys.
+    pub mention_keys: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -238,7 +257,14 @@ pub struct SidebarCategories {
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ChannelNotifyProps {
+    /// `all`, or `mention` when the channel is muted.
     pub mark_unread: String,
+    /// `default`, `all`, `mention` or `none`.
+    pub desktop: String,
+    /// `default`, `on` or `off`; may be absent.
+    pub desktop_sound: String,
+    /// `default`, `on` or `off`.
+    pub ignore_channel_mentions: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
@@ -293,4 +319,7 @@ pub struct ClientConfig {
     pub enable_user_typing_messages: String,
     #[serde(rename = "TimeBetweenUserTypingUpdatesMilliseconds")]
     pub typing_interval_ms: String,
+    /// `"true"`: webhook posts may show `props.override_username`.
+    #[serde(rename = "EnablePostUsernameOverride")]
+    pub enable_post_username_override: String,
 }

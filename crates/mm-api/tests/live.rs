@@ -690,3 +690,51 @@ async fn live_typing_event() {
     .await;
     assert_eq!((got_channel, user), (channel, admin_id));
 }
+
+#[tokio::test]
+#[ignore = "needs the test server: scripts/test-server.sh up, MM_LIVE_URL set"]
+async fn live_posted_meta_and_member_events() {
+    let Some(url) = live_url() else { return };
+    let admin = admin_client(&url).await;
+    let alice = alice_client(&url).await;
+    let alice_id = alice.me().await.unwrap().id;
+    let channel = town_square_id(&alice).await;
+    let root = admin
+        .create_post(&channel, "notify root", None)
+        .await
+        .unwrap();
+    // Replying makes alice follow the thread.
+    alice
+        .create_post(&channel, "alice follows", Some(&root.id))
+        .await
+        .unwrap();
+
+    let mut ws = alice.websocket().await.unwrap();
+    let reply = admin
+        .create_post(&channel, "after follow", Some(&root.id))
+        .await
+        .unwrap();
+    let meta = wait_for(&mut ws, 10, "Posted", |e| match e {
+        WsEvent::Posted { post, meta, .. } if post.id == reply.id => Some(meta),
+        _ => None,
+    })
+    .await;
+    assert_eq!(meta.followers.as_deref(), Some(&[alice_id.clone()][..]));
+    assert_eq!(meta.channel_type, "O");
+
+    let set = |desktop: &str| serde_json::json!({ "desktop": desktop });
+    alice
+        .update_channel_notify_props(&channel, &alice_id, &set("mention"))
+        .await
+        .unwrap();
+    let desktop = wait_for(&mut ws, 10, "ChannelMemberUpdated", |e| match e {
+        WsEvent::ChannelMemberUpdated(m) if m.channel_id == channel => Some(m.notify_props.desktop),
+        _ => None,
+    })
+    .await;
+    alice
+        .update_channel_notify_props(&channel, &alice_id, &set("default"))
+        .await
+        .unwrap();
+    assert_eq!(desktop, "mention");
+}

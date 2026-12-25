@@ -11,7 +11,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use crate::error::ApiError;
-use crate::models::{Channel, Post, Preference, Reaction, SidebarCategory, UserThread};
+use crate::models::{
+    Channel, ChannelMember, Post, Preference, Reaction, SidebarCategory, User, UserThread,
+};
 
 /// Installs the process-wide rustls CryptoProvider (aws-lc-rs, the one reqwest
 /// uses) exactly once. Both aws-lc-rs and ring are compiled in, so rustls
@@ -22,6 +24,18 @@ pub(crate) fn ensure_crypto_provider() {
         // Err means another provider is already installed; that is fine.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+}
+
+/// The `posted` event's fields that bear on notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PostedMeta {
+    /// The thread's followers, for a reply when the server has CRT on.
+    pub followers: Option<Vec<String>>,
+    /// `O`, `P`, `D` or `G`.
+    pub channel_type: String,
+    pub channel_display_name: String,
+    /// `"@username"` of the sender.
+    pub sender_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +49,7 @@ pub enum WsEvent {
         post: Post,
         mentions: Vec<String>,
         team_id: String,
+        meta: PostedMeta,
     },
     PostEdited(Post),
     PostDeleted(Post),
@@ -71,6 +86,10 @@ pub enum WsEvent {
         status: String,
     },
     PreferencesChanged(Vec<Preference>),
+    /// A user's profile changed; with `notify_props` when it is me.
+    UserUpdated(User),
+    /// My membership of a channel changed, such as its notify props.
+    ChannelMemberUpdated(ChannelMember),
     ThreadUpdated {
         team_id: String,
         thread: UserThread,
@@ -201,10 +220,21 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
                     Vec::new()
                 }),
             };
+            let followers = data.get("followers").and_then(|_| {
+                decode_inner(data, "followers")
+                    .map_err(|error| tracing::debug!(%error, "ignoring undecodable followers"))
+                    .ok()
+            });
             WsEvent::Posted {
                 post: decode_post(data)?,
                 mentions,
                 team_id: str_field("team_id"),
+                meta: PostedMeta {
+                    followers,
+                    channel_type: str_field("channel_type"),
+                    channel_display_name: str_field("channel_display_name"),
+                    sender_name: str_field("sender_name"),
+                },
             }
         }
         "post_edited" => WsEvent::PostEdited(decode_post(data)?),
@@ -257,6 +287,10 @@ pub fn parse_event(text: &str) -> Result<Option<WsEvent>, ApiError> {
             user_id: str_field("user_id"),
             status: str_field("status"),
         },
+        "user_updated" => WsEvent::UserUpdated(decode_inner_or_object(data, "user")?),
+        "channel_member_updated" => {
+            WsEvent::ChannelMemberUpdated(decode_inner_or_object(data, "channelMember")?)
+        }
         "preferences_changed" => WsEvent::PreferencesChanged(decode_inner(data, "preferences")?),
         "thread_updated" => WsEvent::ThreadUpdated {
             team_id: either_of(broadcast, data, "team_id"),
