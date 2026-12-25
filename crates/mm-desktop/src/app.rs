@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::emoji_picker::{self, Picker, PickerTab};
 use crate::login::{self, LoginForm};
 use crate::main_view::{self, Screen};
+use crate::reactions_view::quick_media;
 use crate::rich_view::{ImageHandles, safe_link};
 use crate::thread_view;
 use crate::virtual_list::ListState;
@@ -74,6 +75,11 @@ fn wanted_media<'a>(
 ) -> impl Iterator<Item = &'a MediaKey> {
     post.media()
         .filter(|k| matches!(media.get(*k), None | Some(MediaState::Ready(_))))
+}
+
+/// Whether a media key needs asking for: absent, or ready (to mark as used).
+fn missing_or_ready(media: &HashMap<MediaKey, MediaState>, key: &MediaKey) -> bool {
+    matches!(media.get(key), None | Some(MediaState::Ready(_)))
 }
 
 /// The thread pane's posts: its root, then the replies.
@@ -319,6 +325,7 @@ fn starting_view() -> ViewModel {
         threads_entry: None,
         typing: None,
         quick_reactions: Vec::new(),
+        recent_emoji: Vec::new(),
         custom_emoji: Default::default(),
     }
 }
@@ -619,6 +626,7 @@ impl App {
             .into_iter()
             .flat_map(|p| wanted_media(p, &view.media))
             .cloned()
+            .chain(quick_media(&view).filter(|k| missing_or_ready(&view.media, k)))
             .collect();
         let list = self.list_mut(pane);
         list.record(posts, &id, size.height);
@@ -669,6 +677,7 @@ impl App {
             .chain(pane)
             .flat_map(|p| wanted_media(p, &self.view.media))
             .cloned()
+            .chain(quick_media(&self.view).filter(|k| missing_or_ready(&self.view.media, k)))
             .collect();
         if !keys.is_empty() {
             self.send(Intent::LoadMedia(keys));
@@ -726,6 +735,8 @@ impl App {
         }
         if new.threads_view.is_none() {
             self.threads_requested_at = None;
+        } else {
+            self.picker = None;
         }
         let root = |vm: &ViewModel| vm.thread_pane.as_ref().map(|p| p.root_id.clone());
         let new_root = root(&new);
@@ -747,6 +758,12 @@ impl App {
         // The custom emoji list arrives after the picker opens.
         if !Arc::ptr_eq(&old.custom_emoji, &new.custom_emoji) {
             self.request_picker_media();
+            let keys: Vec<MediaKey> = quick_media(&new)
+                .filter(|k| missing_or_ready(&new.media, k))
+                .collect();
+            if !keys.is_empty() {
+                self.send(Intent::LoadMedia(keys));
+            }
         }
     }
 

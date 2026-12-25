@@ -172,7 +172,7 @@ pub fn tabs(has_custom: bool) -> Vec<PickerTab> {
 /// The image keys of the items the card shows now, for the media path.
 pub fn shown_media(picker: &Picker, vm: &ViewModel) -> Vec<MediaKey> {
     picker
-        .items(&vm.quick_reactions, &vm.custom_emoji)
+        .items(&vm.recent_emoji, &vm.custom_emoji)
         .iter()
         .filter_map(PickItem::media_key)
         .collect()
@@ -231,7 +231,7 @@ pub fn overlay<'a>(
                 .on_press(Message::PickerTab(tab)),
         );
     }
-    let items = picker.items(&vm.quick_reactions, &vm.custom_emoji);
+    let items = picker.items(&vm.recent_emoji, &vm.custom_emoji);
     let mut grid = column![];
     for line in items.chunks(PER_ROW) {
         grid = grid.push(row(line.iter().map(|item| cell(item, images))));
@@ -265,9 +265,52 @@ pub fn overlay<'a>(
     .into()
 }
 
+/// Escape closes the picker, whatever has focus.
+pub fn escape_pressed(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _id: iced::window::Id,
+) -> Option<Message> {
+    use iced::keyboard::{Event::KeyPressed, Key, key::Named};
+    match event {
+        iced::Event::Keyboard(KeyPressed {
+            key: Key::Named(Named::Escape),
+            ..
+        }) => Some(Message::ClosePicker),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::keyboard::{Event::KeyPressed, Key, Location, Modifiers, key};
+
+    fn press(named: key::Named) -> iced::Event {
+        iced::Event::Keyboard(KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn escape_maps_to_close_picker_and_other_keys_to_nothing() {
+        let status = iced::event::Status::Ignored;
+        let id = iced::window::Id::unique();
+        assert!(matches!(
+            escape_pressed(press(key::Named::Escape), status, id),
+            Some(Message::ClosePicker)
+        ));
+        assert!(escape_pressed(press(key::Named::Enter), status, id).is_none());
+        let char_key =
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(Modifiers::empty()));
+        assert!(escape_pressed(char_key, status, id).is_none());
+    }
 
     fn custom(names: &[&str]) -> Vec<CustomEmoji> {
         names

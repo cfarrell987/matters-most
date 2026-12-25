@@ -129,3 +129,12 @@ pub fn action_bar<'a>(
     }
     bar
 }
+
+/// The images of custom emoji among the quick reactions.
+pub fn quick_media(vm: &ViewModel) -> impl Iterator<Item = mm_core::MediaKey> + '_ {
+    vm.quick_reactions
+        .iter()
+        .filter(|name| emojis::get_by_shortcode(name).is_none())
+        .filter_map(|name| vm.custom_emoji.iter().find(|c| c.name == *name))
+        .map(|c| mm_core::MediaKey::Emoji(c.id.clone()))
+}

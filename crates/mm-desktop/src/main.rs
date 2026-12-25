@@ -37,22 +37,6 @@ fn scale_events(
     }
 }
 
-/// Escape, wherever focus is (a focused text input does not claim it).
-fn escape_pressed(
-    event: iced::Event,
-    _status: iced::event::Status,
-    _id: iced::window::Id,
-) -> Option<Message> {
-    use iced::keyboard::{Event::KeyPressed, Key, key::Named};
-    match event {
-        iced::Event::Keyboard(KeyPressed {
-            key: Key::Named(Named::Escape),
-            ..
-        }) => Some(Message::ClosePicker),
-        _ => None,
-    }
-}
-
 fn main() -> iced::Result {
     // glibc gives each thread that allocates under contention its own arena
     // (up to 8 per core), and decode threads otherwise grow extra arenas
@@ -76,7 +60,7 @@ fn main() -> iced::Result {
                 Subscription::none()
             };
             let escape = if app.picker_open() {
-                iced::event::listen_with(escape_pressed)
+                iced::event::listen_with(emoji_picker::escape_pressed)
             } else {
                 Subscription::none()
             };

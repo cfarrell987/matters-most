@@ -1325,3 +1325,40 @@ fn escape_closes_picker() {
     let _ = app.update(Message::ClosePicker);
     assert!(!app.picker_open());
 }
+
+#[test]
+fn custom_quick_reaction_requests_its_image() {
+    let (mut app, mut rx) = app_with(logged_in_view());
+    let view = ViewModel {
+        quick_reactions: vec!["smile".into(), "blobwave".into()],
+        custom_emoji: Arc::new(vec![mm_api::CustomEmoji {
+            id: "e1".into(),
+            name: "blobwave".into(),
+        }]),
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    match rx.try_recv() {
+        Ok(Intent::LoadMedia(keys)) => assert_eq!(keys, [MediaKey::Emoji("e1".into())]),
+        other => panic!("expected LoadMedia, got {other:?}"),
+    }
+}
+
+#[test]
+fn picker_closes_when_threads_view_opens() {
+    let (mut app, _rx) = app_with(logged_in_view());
+    let _ = app.update(Message::OpenPicker {
+        post_id: "p1".into(),
+        in_pane: false,
+    });
+    let threads = mm_core::ThreadsView {
+        items: Vec::new(),
+        has_more: false,
+    };
+    let view = ViewModel {
+        threads_view: Some(threads),
+        ..(*app.view).clone()
+    };
+    let _ = app.update(Message::Engine(Output::View(Arc::new(view))));
+    assert!(!app.picker_open());
+}

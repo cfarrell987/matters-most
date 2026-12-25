@@ -111,6 +111,7 @@ pub struct ViewModel {
     /// Who is typing in the open channel.
     pub typing: Option<String>,
     pub quick_reactions: Vec<String>,
+    pub recent_emoji: Vec<String>,
     pub custom_emoji: Arc<Vec<CustomEmoji>>,
 }
 
@@ -128,7 +129,6 @@ pub fn build_view(
         .as_deref()
         .map(|team| build_sidebar(store, team))
         .unwrap_or_default();
-
     let teams = store
         .teams
         .iter()
@@ -146,7 +146,6 @@ pub fn build_view(
             }
         })
         .collect();
-
     let mode = store.reply_mode();
     let collapsed = mode == ReplyMode::Collapsed;
     let ids = store
@@ -154,7 +153,6 @@ pub fn build_view(
         .as_ref()
         .and_then(|c| store.channel_posts.get(c));
     let posts = post_rows(store, ids.into_iter().flatten().map(String::as_str), mode);
-
     ViewModel {
         session: session.clone(),
         connection: conn.clone(),
@@ -178,6 +176,7 @@ pub fn build_view(
         threads_entry: threads_entry(store, collapsed),
         typing: channel_typing(store, mode),
         quick_reactions: store.quick_reactions(),
+        recent_emoji: store.recent_emoji_names(),
         custom_emoji: Arc::clone(&store.custom_emoji),
     }
 }

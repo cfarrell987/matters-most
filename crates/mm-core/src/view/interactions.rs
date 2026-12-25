@@ -412,6 +412,17 @@ mod tests {
     }
 
     #[test]
+    fn view_lists_every_recent_emoji_in_order() {
+        let mut s = store(ReplyMode::Collapsed);
+        for name in ["a", "b", "c", "d", "e"] {
+            s.note_recent_emoji(name);
+        }
+        let v = view(&s);
+        assert_eq!(v.recent_emoji, ["e", "d", "c", "b", "a"]);
+        assert_eq!(v.quick_reactions, ["e", "d", "c"]);
+    }
+
+    #[test]
     fn custom_reaction_media_key_in_post_keys() {
         let mut s = store(ReplyMode::Collapsed);
         let mut p = post("p", "a", "");

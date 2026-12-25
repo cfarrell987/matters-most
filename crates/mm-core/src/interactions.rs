@@ -178,6 +178,11 @@ impl Store {
         }
     }
 
+    /// Every recent emoji name, most recent first.
+    pub fn recent_emoji_names(&self) -> Vec<String> {
+        self.recent_emoji.iter().map(|e| e.name.clone()).collect()
+    }
+
     /// The first three recent emoji, else the default set.
     pub fn quick_reactions(&self) -> Vec<String> {
         if self.recent_emoji.is_empty() {

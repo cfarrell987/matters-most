@@ -205,6 +205,7 @@ fn post_body_builds_every_block_kind() {
         threads_entry: None,
         typing: None,
         quick_reactions: Vec::new(),
+        recent_emoji: Vec::new(),
         custom_emoji: Default::default(),
     };
     let file_key = MediaKey::External("https://i.example/f.png".into());
